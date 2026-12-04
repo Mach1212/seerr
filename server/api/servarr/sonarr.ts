@@ -1,6 +1,6 @@
 import logger from '@server/logger';
 import type { AxiosResponse } from 'axios';
-import ServarrBase from './base';
+import ServarrBase, { type AutomaticSearchWait } from './base';
 
 export interface SonarrSeason {
   seasonNumber: number;
@@ -185,6 +185,22 @@ class SonarrAPI extends ServarrBase<{
 
   public getReleases(seriesId: number, seasonNumber: number) {
     return this.interactiveSearch({ seriesId, seasonNumber });
+  }
+
+  /**
+   * Sonarr's automatic search for one season, which grabs its best releases:
+   * a season pack, or one per episode.
+   */
+  public grabBest(
+    seriesId: number,
+    seasonNumber: number,
+    wait?: AutomaticSearchWait
+  ) {
+    return this.automaticSearch(
+      { name: 'SeasonSearch', seriesId, seasonNumber },
+      { path: '/history/series', params: { seriesId, seasonNumber } },
+      wait
+    );
   }
 
   public async getSeriesByTvdbId(id: number): Promise<SonarrSeries> {

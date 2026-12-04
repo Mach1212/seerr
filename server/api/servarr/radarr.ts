@@ -1,6 +1,6 @@
 import logger from '@server/logger';
 import type { AxiosResponse } from 'axios';
-import ServarrBase from './base';
+import ServarrBase, { type AutomaticSearchWait } from './base';
 
 export interface RadarrMovieOptions {
   title: string;
@@ -111,6 +111,14 @@ class RadarrAPI extends ServarrBase<{ movieId: number }> {
   };
 
   public getReleases = (movieId: number) => this.interactiveSearch({ movieId });
+
+  /** Radarr's automatic search for the movie, which grabs its best release. */
+  public grabBest = (movieId: number, wait?: AutomaticSearchWait) =>
+    this.automaticSearch(
+      { name: 'MoviesSearch', movieIds: [movieId] },
+      { path: '/history/movie', params: { movieId } },
+      wait
+    );
 
   public async getMovieByTmdbId(id: number): Promise<RadarrMovie> {
     let response: AxiosResponse<RadarrMovie[]>;

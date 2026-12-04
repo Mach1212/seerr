@@ -7547,6 +7547,66 @@ paths:
           description: The Radarr or Sonarr server that has the title is not configured
         '500':
           description: Radarr or Sonarr could not grab the release
+  /media/{mediaId}/releases/grab-best:
+    post:
+      summary: Grab the best release
+      description: |
+        Runs Radarr's automatic search for a movie, or Sonarr's for one season of a show: the search they run by themselves after a failed download. Radarr or Sonarr picks the best releases it would accept and hands them to its download client. Waits up to two minutes for the search to finish.
+
+        Requires the `ADMIN` permission.
+      tags:
+        - media
+      parameters:
+        - in: path
+          name: mediaId
+          description: Media ID
+          required: true
+          example: '1'
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                is4k:
+                  type: boolean
+                  example: false
+                seasonNumber:
+                  type: integer
+                  minimum: 0
+                  description: The season to search. Required for a show.
+                  example: 1
+      responses:
+        '200':
+          description: What Radarr or Sonarr did
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - result
+                properties:
+                  result:
+                    type: string
+                    enum: [grabbed, none, searching]
+                    description: grabbed, it sent its best releases to the download client; none, it found no release it would grab; searching, it was still searching after two minutes and grabs by itself when it finishes
+                  titles:
+                    type: array
+                    description: The releases it grabbed, one for a movie or a season pack
+                    items:
+                      type: string
+                    example: [Iron.Man.2008.2160p.BluRay.REMUX.DV.H.265-4KHDHub]
+        '400':
+          description: A show without a season number, or an invalid request body
+        '404':
+          description: The title is not in Radarr or Sonarr
+        '409':
+          description: The Radarr or Sonarr server that has the title is not configured
+        '500':
+          description: Radarr or Sonarr could not search
   /media/{mediaId}/{status}:
     post:
       summary: Update media status

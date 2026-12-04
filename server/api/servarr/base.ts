@@ -1,8 +1,12 @@
 import ExternalAPI from '@server/api/externalapi';
-import type { ArrRelease } from '@server/interfaces/api/releaseInterfaces';
+import type {
+  ArrGrabBestResponse,
+  ArrRelease,
+} from '@server/interfaces/api/releaseInterfaces';
 import type { AvailableCacheIds } from '@server/lib/cache';
 import cacheManager from '@server/lib/cache';
 import { getSettings, type DVRSettings } from '@server/lib/settings';
+import { setTimeout as sleep } from 'node:timers/promises';
 import {
   RELEASE_REQUEST_TIMEOUT_MS,
   toArrRelease,
@@ -82,6 +86,37 @@ interface QueueResponse<QueueItemAppendT> {
   sortDirection: string;
   totalRecords: number;
   records: (QueueItem & QueueItemAppendT)[];
+}
+
+const COMMAND_POLL_INTERVAL_MS = 1000;
+
+/** What Seerr reads of a command Radarr or Sonarr runs. */
+interface ServarrCommand {
+  id: number;
+  status:
+    | 'queued'
+    | 'started'
+    | 'completed'
+    | 'failed'
+    | 'aborted'
+    | 'cancelled'
+    | 'orphaned';
+  /** When the command was queued, to the second. */
+  queued: string;
+  message?: string | null;
+  exception?: string | null;
+}
+
+/** What Seerr reads of a grab in Radarr's or Sonarr's history. */
+interface ServarrGrab {
+  /** To the second. */
+  date: string;
+  sourceTitle: string;
+}
+
+export interface AutomaticSearchWait {
+  pollIntervalMs?: number;
+  timeoutMs?: number;
 }
 
 class ServarrBase<QueueItemAppendT> extends ExternalAPI {
@@ -256,6 +291,63 @@ class ServarrBase<QueueItemAppendT> extends ExternalAPI {
     });
 
     return response.data.map(toArrRelease);
+  }
+
+  /**
+   * Runs one of Radarr's or Sonarr's automatic searches, the kind they run by
+   * themselves after a failed download: they grab the best releases they would
+   * accept. Waits for the search as long as for an interactive search, then
+   * reads what it grabbed from the title's history.
+   */
+  protected async automaticSearch(
+    command: { name: string } & Record<string, unknown>,
+    history: { path: string; params: Record<string, number> },
+    {
+      pollIntervalMs = COMMAND_POLL_INTERVAL_MS,
+      timeoutMs = RELEASE_REQUEST_TIMEOUT_MS,
+    }: AutomaticSearchWait = {}
+  ): Promise<ArrGrabBestResponse> {
+    const deadline = Date.now() + timeoutMs;
+    const {
+      data: { id },
+    } = await this.axios.post<ServarrCommand>('/command', command);
+    const readSearch = async () =>
+      (await this.axios.get<ServarrCommand>(`/command/${id}`)).data;
+
+    let search = await readSearch();
+    while (search.status === 'queued' || search.status === 'started') {
+      if (Date.now() >= deadline) {
+        return { result: 'searching' };
+      }
+      await sleep(pollIntervalMs);
+      search = await readSearch();
+    }
+
+    if (search.status !== 'completed') {
+      // An exception's first line is its type and message; the rest is the stack.
+      const reason = search.exception?.split('\n', 1)[0] || search.message;
+      throw new Error(
+        `The search ${search.status}${reason ? `: ${reason}` : ''}`
+      );
+    }
+
+    const { data: grabs } = await this.axios.get<ServarrGrab[]>(history.path, {
+      params: { ...history.params, eventType: 'grabbed' },
+    });
+    const queued = Date.parse(search.queued);
+    // Sonarr records a grab once for each episode the release holds.
+    const titles = [
+      ...new Set(
+        grabs
+          .filter((grab) => Date.parse(grab.date) >= queued)
+          .sort((a, b) => Date.parse(a.date) - Date.parse(b.date))
+          .map((grab) => grab.sourceTitle)
+      ),
+    ];
+
+    return titles.length > 0
+      ? { result: 'grabbed', titles }
+      : { result: 'none' };
   }
 
   protected async runCommand(

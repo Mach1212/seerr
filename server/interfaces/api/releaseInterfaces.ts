@@ -42,3 +42,24 @@ export const arrReleaseGrabRequest = z.object({
 });
 
 export type ArrReleaseGrabRequest = z.input<typeof arrReleaseGrabRequest>;
+
+/** What Radarr or Sonarr did when asked to grab the best release by itself. */
+export interface ArrGrabBestResponse {
+  /**
+   * `grabbed`: it sent the best releases it found to its download client.
+   * `none`: it found no release it would grab.
+   * `searching`: it was still searching when Seerr stopped waiting; it grabs
+   * the best releases by itself when it finishes.
+   */
+  result: 'grabbed' | 'none' | 'searching';
+  /** The releases it grabbed: one for a movie or a season pack. */
+  titles?: string[];
+}
+
+export const arrGrabBestRequest = z.object({
+  is4k: z.boolean().default(false),
+  /** Required for a show. */
+  seasonNumber: z.number().int().nonnegative().optional(),
+});
+
+export type ArrGrabBestRequest = z.input<typeof arrGrabBestRequest>;

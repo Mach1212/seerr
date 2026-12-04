@@ -5,7 +5,9 @@ import { MediaType } from '@server/constants/media';
 import { getRepository } from '@server/datasource';
 import Media from '@server/entity/Media';
 import {
+  arrGrabBestRequest,
   arrReleaseGrabRequest,
+  type ArrGrabBestResponse,
   type ArrRelease,
   type ArrReleasesResponse,
 } from '@server/interfaces/api/releaseInterfaces';
@@ -178,6 +180,64 @@ mediaReleaseRoutes.post<{ id: string }>(
       userId: req.user?.id,
     });
     return res.status(204).send();
+  }
+);
+
+mediaReleaseRoutes.post<{ id: string }, ArrGrabBestResponse>(
+  '/:id/releases/grab-best',
+  isAuthenticated(Permission.ADMIN),
+  async (req, res, next) => {
+    const body = arrGrabBestRequest.safeParse(req.body ?? {});
+    if (!body.success) {
+      return next({ status: 400, message: z.prettifyError(body.error) });
+    }
+
+    const arr = await findArrMedia(Number(req.params.id), body.data.is4k);
+    if ('status' in arr) {
+      return next(arr);
+    }
+
+    let outcome: ArrGrabBestResponse;
+    try {
+      switch (arr.service) {
+        case 'radarr':
+          outcome = await arr.api.grabBest(arr.externalServiceId);
+          break;
+        case 'sonarr':
+          if (body.data.seasonNumber === undefined) {
+            return next({
+              status: 400,
+              message: 'Grabbing the best of a show needs a season number.',
+            });
+          }
+          outcome = await arr.api.grabBest(
+            arr.externalServiceId,
+            body.data.seasonNumber
+          );
+          break;
+      }
+    } catch (e) {
+      const message = arrErrorMessage(e);
+      logger.error('Best release grab failed', {
+        label: 'Media',
+        mediaId: req.params.id,
+        errorMessage: message,
+      });
+      return next({
+        status: 500,
+        message: `${arr.serviceName} could not grab the best release: ${message}`,
+      });
+    }
+
+    logger.info('Best release search finished', {
+      label: 'Media',
+      mediaId: req.params.id,
+      seasonNumber: body.data.seasonNumber,
+      result: outcome.result,
+      titles: outcome.titles,
+      userId: req.user?.id,
+    });
+    return res.status(200).json(outcome);
   }
 );
 

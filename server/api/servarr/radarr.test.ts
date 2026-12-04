@@ -257,3 +257,63 @@ describe('RadarrAPI addMovie', () => {
     assert.strictEqual(search.mock.calls[0].arguments[0], 7);
   });
 });
+
+describe('RadarrAPI grabBest', () => {
+  afterEach(() => mock.restoreAll());
+
+  const queued = '2026-12-04T16:00:00Z';
+
+  it('asks until Radarr has finished its search, then reads what it grabbed since', async () => {
+    const radarr = buildRadarr();
+    const statuses = ['queued', 'started', 'completed'];
+    mock.method(getAxios(radarr), 'post', async () => ({
+      data: { id: 3, status: 'queued', queued },
+    }));
+    const get = mock.method(getAxios(radarr), 'get', async (url: string) =>
+      url === '/command/3'
+        ? { data: { id: 3, status: statuses.shift(), queued } }
+        : {
+            data: [
+              {
+                date: '2026-11-26T15:42:22Z',
+                sourceTitle: 'Tron.1982.1080p.WEB-DL-VegaMovies',
+              },
+              {
+                date: '2026-12-04T16:00:41Z',
+                sourceTitle: 'Tron.1982.2160p.BluRay.REMUX.DV-UHDMovies',
+              },
+            ],
+          }
+    );
+
+    const outcome = await radarr.grabBest(12, { pollIntervalMs: 1 });
+
+    assert.deepStrictEqual(outcome, {
+      result: 'grabbed',
+      titles: ['Tron.1982.2160p.BluRay.REMUX.DV-UHDMovies'],
+    });
+    assert.deepStrictEqual(
+      get.mock.calls.map((call) => call.arguments[0]),
+      ['/command/3', '/command/3', '/command/3', '/history/movie']
+    );
+  });
+
+  it('stops waiting at the deadline while Radarr is still searching', async () => {
+    const radarr = buildRadarr();
+    mock.method(getAxios(radarr), 'post', async () => ({
+      data: { id: 3, status: 'started', queued },
+    }));
+    const get = mock.method(getAxios(radarr), 'get', async (url: string) => {
+      assert.strictEqual(url, '/command/3');
+      return { data: { id: 3, status: 'started', queued } };
+    });
+
+    const outcome = await radarr.grabBest(12, {
+      pollIntervalMs: 1,
+      timeoutMs: 20,
+    });
+
+    assert.deepStrictEqual(outcome, { result: 'searching' });
+    assert.ok(get.mock.callCount() > 1);
+  });
+});

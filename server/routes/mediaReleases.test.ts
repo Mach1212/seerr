@@ -26,6 +26,43 @@ const releaseCache = new Set<string>();
 const grabbed: string[] = [];
 let searchDelayMs = 0;
 
+interface AutomaticSearch {
+  status: 'completed' | 'failed';
+  grab?: string;
+  exception?: string;
+}
+
+type SearchTarget =
+  | { movieIds: number[] }
+  | { seriesId: number; seasonNumber: number };
+
+let nextSearch: AutomaticSearch = { status: 'completed' };
+const commandsRun: ({ name: string } & SearchTarget)[] = [];
+const commands = new Map<
+  number,
+  { target: SearchTarget; queued: string; ended?: AutomaticSearch }
+>();
+// Sonarr records a grab once for each episode of the release.
+const EPISODES_PER_SEASON = 3;
+const grabHistory: {
+  movieId?: number;
+  seriesId?: number;
+  seasonNumber?: number;
+  date: string;
+  sourceTitle: string;
+}[] = [];
+
+// Radarr's and Sonarr's timestamps are to the second.
+const arrNow = () => new Date().toISOString().replace(/\.\d+Z$/, 'Z');
+
+async function readBody(req: http.IncomingMessage): Promise<string> {
+  let body = '';
+  for await (const chunk of req) {
+    body += chunk;
+  }
+  return body;
+}
+
 function searchKey(params: URLSearchParams): string {
   const movieId = params.get('movieId');
   const seriesId = params.get('seriesId');
@@ -51,6 +88,66 @@ const fakeArr = http.createServer(async (req, res) => {
   if (url.searchParams.get('apikey') !== ARR_API_KEY) {
     return reply(401, { message: 'Unauthorized' });
   }
+  if (url.pathname === '/api/v3/command' && req.method === 'POST') {
+    const { name, ...target }: { name: string } & SearchTarget = JSON.parse(
+      await readBody(req)
+    );
+    commandsRun.push({ name, ...target });
+    const id = commandsRun.length;
+    const queued = arrNow();
+    commands.set(id, { target, queued });
+    return reply(201, { id, name, status: 'queued', queued });
+  }
+  const commandId = /^\/api\/v3\/command\/(\d+)$/.exec(url.pathname)?.[1];
+  if (commandId) {
+    const command = commands.get(Number(commandId));
+    if (!command) {
+      return reply(404, { message: 'NotFound' });
+    }
+    // The search runs between the command and Seerr's first look at it.
+    if (!command.ended) {
+      command.ended = nextSearch;
+      const { grab } = nextSearch;
+      const { target } = command;
+      if (grab && 'movieIds' in target) {
+        grabHistory.push({
+          movieId: target.movieIds[0],
+          date: arrNow(),
+          sourceTitle: grab,
+        });
+      } else if (grab && 'seriesId' in target) {
+        const { seriesId, seasonNumber } = target;
+        grabHistory.push(
+          ...Array.from({ length: EPISODES_PER_SEASON }, () => ({
+            seriesId,
+            seasonNumber,
+            date: arrNow(),
+            sourceTitle: grab,
+          }))
+        );
+      }
+    }
+    return reply(200, {
+      id: Number(commandId),
+      status: command.ended.status,
+      queued: command.queued,
+      message: command.ended.status === 'failed' ? 'Failed' : null,
+      exception: command.ended.exception ?? null,
+    });
+  }
+  if (url.pathname.startsWith('/api/v3/history/')) {
+    const param = (name: string) => Number(url.searchParams.get(name));
+    const grabs = grabHistory.filter((grab) =>
+      url.pathname === '/api/v3/history/movie'
+        ? grab.movieId === param('movieId')
+        : grab.seriesId === param('seriesId') &&
+          grab.seasonNumber === param('seasonNumber')
+    );
+    return reply(
+      200,
+      url.searchParams.get('eventType') === 'grabbed' ? grabs : []
+    );
+  }
   if (url.pathname !== '/api/v3/release') {
     return reply(404, { message: 'Not found' });
   }
@@ -60,11 +157,7 @@ const fakeArr = http.createServer(async (req, res) => {
     return;
   }
 
-  let body = '';
-  for await (const chunk of req) {
-    body += chunk;
-  }
-  const { guid }: { guid: string } = JSON.parse(body);
+  const { guid }: { guid: string } = JSON.parse(await readBody(req));
   if (!releaseCache.has(guid)) {
     return reply(404, {
       message: "Couldn't find requested release in cache, try searching again",
@@ -207,6 +300,10 @@ beforeEach(() => {
   releaseCache.clear();
   grabbed.length = 0;
   searchDelayMs = 0;
+  nextSearch = { status: 'completed' };
+  commandsRun.length = 0;
+  commands.clear();
+  grabHistory.length = 0;
 
   const settings = getSettings();
   settings.network.apiRequestTimeout = defaultApiRequestTimeout;
@@ -381,6 +478,114 @@ describe('POST /media/:id/releases/grab', () => {
   });
 });
 
+describe('POST /media/:id/releases/grab-best', () => {
+  it('runs the automatic search of the Radarr server that has the movie and answers with what it grabbed', async () => {
+    const movie = await seedMedia(MediaType.MOVIE, 1, 12);
+    grabHistory.push({
+      movieId: 12,
+      date: '2026-11-26T15:42:22Z',
+      sourceTitle: 'Tron.1982.1080p.WEB-DL-VegaMovies',
+    });
+    nextSearch = {
+      status: 'completed',
+      grab: 'Tron.1982.2160p.BluRay.REMUX.DV-UHDMovies',
+    };
+    const admin = await loginAs('admin@seerr.dev');
+
+    const res = await admin
+      .post(`/media/${movie.id}/releases/grab-best`)
+      .send({ is4k: false });
+
+    assert.deepStrictEqual(
+      { status: res.status, body: res.body, commandsRun },
+      {
+        status: 200,
+        body: {
+          result: 'grabbed',
+          titles: ['Tron.1982.2160p.BluRay.REMUX.DV-UHDMovies'],
+        },
+        commandsRun: [{ name: 'MoviesSearch', movieIds: [12] }],
+      }
+    );
+  });
+
+  it('answers none when Radarr grabs nothing, whatever it grabbed before', async () => {
+    const movie = await seedMedia(MediaType.MOVIE, 1, 12);
+    grabHistory.push({
+      movieId: 12,
+      date: '2026-11-26T15:42:22Z',
+      sourceTitle: 'Tron.1982.1080p.WEB-DL-VegaMovies',
+    });
+    const admin = await loginAs('admin@seerr.dev');
+
+    const res = await admin.post(`/media/${movie.id}/releases/grab-best`);
+
+    assert.deepStrictEqual(
+      { status: res.status, body: res.body },
+      { status: 200, body: { result: 'none' } }
+    );
+  });
+
+  it("passes on why Radarr's search failed, without the stack", async () => {
+    const movie = await seedMedia(MediaType.MOVIE, 1, 12);
+    nextSearch = {
+      status: 'failed',
+      exception:
+        'System.ApplicationException: Expected query to return 1 rows but returned 0\n   at NzbDrone.Core.Datastore.BasicRepository`1.Get(IEnumerable`1 ids)',
+    };
+    const admin = await loginAs('admin@seerr.dev');
+
+    const res = await admin
+      .post(`/media/${movie.id}/releases/grab-best`)
+      .send({});
+
+    assert.strictEqual(res.status, 500);
+    assert.match(
+      res.body.message,
+      /Expected query to return 1 rows but returned 0$/
+    );
+  });
+
+  it('runs the automatic search of the season in Sonarr and answers with each release it grabbed once', async () => {
+    const show = await seedMedia(MediaType.TV, 0, 9);
+    nextSearch = {
+      status: 'completed',
+      grab: 'Battlestar.Galactica.S01.1080p.BluRay.H.265-4KHDHub',
+    };
+    const admin = await loginAs('admin@seerr.dev');
+
+    const res = await admin
+      .post(`/media/${show.id}/releases/grab-best`)
+      .send({ seasonNumber: 1 });
+
+    assert.deepStrictEqual(
+      { status: res.status, body: res.body, commandsRun },
+      {
+        status: 200,
+        body: {
+          result: 'grabbed',
+          titles: ['Battlestar.Galactica.S01.1080p.BluRay.H.265-4KHDHub'],
+        },
+        commandsRun: [{ name: 'SeasonSearch', seriesId: 9, seasonNumber: 1 }],
+      }
+    );
+  });
+
+  it('refuses a show without a season', async () => {
+    const show = await seedMedia(MediaType.TV, 0, 9);
+    const admin = await loginAs('admin@seerr.dev');
+
+    const res = await admin
+      .post(`/media/${show.id}/releases/grab-best`)
+      .send({});
+
+    assert.deepStrictEqual(
+      { status: res.status, commandsRun },
+      { status: 400, commandsRun: [] }
+    );
+  });
+});
+
 describe('the release routes', () => {
   type Agent = Awaited<ReturnType<typeof loginAs>>;
   const routes = {
@@ -390,6 +595,8 @@ describe('the release routes', () => {
       agent
         .post(`/media/${mediaId}/releases/grab`)
         .send({ guid: 'remux', indexerId: 1 }),
+    'grab the best release': (agent: Agent, mediaId: number) =>
+      agent.post(`/media/${mediaId}/releases/grab-best`).send({}),
   };
 
   for (const [name, send] of Object.entries(routes)) {

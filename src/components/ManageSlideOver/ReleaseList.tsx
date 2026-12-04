@@ -1,13 +1,20 @@
 import Spinner from '@app/assets/spinner.svg';
 import Button from '@app/components/Common/Button';
+import ConfirmButton from '@app/components/Common/ConfirmButton';
 import ReleaseCard from '@app/components/ManageSlideOver/ReleaseCard';
+import useToasts from '@app/hooks/useToasts';
+import globalMessages from '@app/i18n/globalMessages';
 import defineMessages from '@app/utils/defineMessages';
 import { getApiErrorMessage } from '@app/utils/errorHelpers';
 import {
+  ArrowDownTrayIcon,
+  CheckIcon,
   ChevronDownIcon,
   MagnifyingGlassIcon,
 } from '@heroicons/react/24/solid';
 import type {
+  ArrGrabBestRequest,
+  ArrGrabBestResponse,
   ArrRelease,
   ArrReleasesResponse,
 } from '@server/interfaces/api/releaseInterfaces';
@@ -20,6 +27,17 @@ const messages = defineMessages('components.ManageSlideOver.ReleaseList', {
   searching: 'Searching…',
   searchHint: 'This can take up to a minute.',
   searchError: 'Something went wrong while searching for releases.',
+  grabBest: 'Grab Best',
+  grabbingBest: 'Grabbing Best…',
+  grabbedBest: 'Grabbed',
+  grabBestSuccess: '{arr} grabbed <strong>{title}</strong>.',
+  grabBestSuccessMany: '{arr} grabbed {count} releases.',
+  grabBestNone:
+    '{arr} found no release it would grab. Search Releases shows why.',
+  grabBestStillSearching:
+    '{arr} is still searching. It grabs the best release by itself when it finishes.',
+  grabBestError:
+    'Something went wrong while {arr} searched for the best release.',
   season: 'Season',
   seasonOption:
     'Season {seasonNumber} ({episodeCount, plural, one {# episode} other {# episodes}})',
@@ -51,12 +69,17 @@ const ReleaseList = ({
   onGrabbed,
 }: ReleaseListProps) => {
   const intl = useIntl();
+  const { addToast } = useToasts();
+  const arr = mediaType === 'movie' ? 'Radarr' : 'Sonarr';
   const seasonOptions = mediaType === 'tv' ? (seasons ?? []) : [];
   const [pickedSeason, setPickedSeason] = useState<number>();
   const seasonNumber = pickedSeason ?? seasonOptions[0]?.seasonNumber;
   const [searchState, setSearchState] = useState<SearchState>({
     status: 'idle',
   });
+  const [grabBestState, setGrabBestState] = useState<
+    'idle' | 'grabbing' | 'grabbed'
+  >('idle');
   const [showAll, setShowAll] = useState(false);
   const searchRequest = useRef<AbortController | null>(null);
 
@@ -67,6 +90,7 @@ const ReleaseList = ({
     setPickedSeason(newSeasonNumber);
     setShowAll(false);
     setSearchState({ status: 'idle' });
+    setGrabBestState('idle');
   };
 
   const search = async () => {
@@ -93,6 +117,71 @@ const ReleaseList = ({
     }
   };
 
+  const grabBest = async () => {
+    const request: ArrGrabBestRequest = { is4k, seasonNumber };
+    setGrabBestState('grabbing');
+
+    let outcome: ArrGrabBestResponse;
+    try {
+      // No timeout, as for a search: Radarr and Sonarr search before they grab.
+      const response = await axios.post<ArrGrabBestResponse>(
+        `/api/v1/media/${mediaId}/releases/grab-best`,
+        request
+      );
+      outcome = response.data;
+    } catch (e) {
+      setGrabBestState('idle');
+      addToast(
+        <span className="break-words">
+          {getApiErrorMessage(e) ??
+            intl.formatMessage(messages.grabBestError, { arr })}
+        </span>,
+        { appearance: 'error', autoDismiss: true }
+      );
+      return;
+    }
+
+    switch (outcome.result) {
+      case 'grabbed': {
+        const titles = outcome.titles ?? [];
+        setGrabBestState('grabbed');
+        addToast(
+          <span>
+            {titles.length === 1
+              ? intl.formatMessage(messages.grabBestSuccess, {
+                  arr,
+                  title: titles[0],
+                  strong: (msg: React.ReactNode) => (
+                    <strong className="break-all">{msg}</strong>
+                  ),
+                })
+              : intl.formatMessage(messages.grabBestSuccessMany, {
+                  arr,
+                  count: titles.length,
+                })}
+          </span>,
+          { appearance: 'success', autoDismiss: true }
+        );
+        onGrabbed();
+        break;
+      }
+      case 'none':
+        setGrabBestState('idle');
+        addToast(intl.formatMessage(messages.grabBestNone, { arr }), {
+          appearance: 'warning',
+          autoDismiss: true,
+        });
+        break;
+      case 'searching':
+        setGrabBestState('idle');
+        addToast(intl.formatMessage(messages.grabBestStillSearching, { arr }), {
+          appearance: 'info',
+          autoDismiss: true,
+        });
+        break;
+    }
+  };
+
   const isSearching = searchState.status === 'searching';
   const results = searchState.status === 'done' ? searchState.results : [];
   const visibleResults = showAll
@@ -106,6 +195,7 @@ const ReleaseList = ({
           <select
             aria-label={intl.formatMessage(messages.season)}
             value={seasonNumber}
+            disabled={grabBestState === 'grabbing'}
             onChange={(e) => changeSeason(Number(e.target.value))}
           >
             {seasonOptions.map((season) => (
@@ -134,9 +224,34 @@ const ReleaseList = ({
             )}
           </span>
         </Button>
+        {grabBestState === 'idle' ? (
+          <ConfirmButton
+            onClick={() => grabBest()}
+            confirmText={intl.formatMessage(globalMessages.areyousure)}
+            className="w-full"
+          >
+            <ArrowDownTrayIcon />
+            <span>{intl.formatMessage(messages.grabBest)}</span>
+          </ConfirmButton>
+        ) : (
+          <Button
+            buttonType={grabBestState === 'grabbed' ? 'success' : 'danger'}
+            className="w-full"
+            disabled
+          >
+            {grabBestState === 'grabbed' ? <CheckIcon /> : <Spinner />}
+            <span>
+              {intl.formatMessage(
+                grabBestState === 'grabbed'
+                  ? messages.grabbedBest
+                  : messages.grabbingBest
+              )}
+            </span>
+          </Button>
+        )}
       </div>
       <div role="status">
-        {isSearching && (
+        {(isSearching || grabBestState === 'grabbing') && (
           <p className="mt-1 text-xs text-gray-400">
             {intl.formatMessage(messages.searchHint)}
           </p>
