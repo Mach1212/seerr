@@ -368,6 +368,7 @@ export type JobId =
   | 'sonarr-scan'
   | 'download-sync'
   | 'download-sync-reset'
+  | 'download-retry'
   | 'jellyfin-recently-added-scan'
   | 'jellyfin-full-scan'
   | 'image-cache-cleanup'
@@ -601,6 +602,9 @@ class Settings {
         },
         'download-sync-reset': {
           schedule: '0 0 1 * * *',
+        },
+        'download-retry': {
+          schedule: '0 0 6 * * *',
         },
         'jellyfin-recently-added-scan': {
           schedule: '0 */5 * * * *',

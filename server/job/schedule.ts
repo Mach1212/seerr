@@ -1,6 +1,7 @@
 import { MediaServerType } from '@server/constants/server';
 import blocklistedTagsProcessor from '@server/job/blocklistedTagsProcessor';
 import availabilitySync from '@server/lib/availabilitySync';
+import { retryDownloads } from '@server/lib/downloads';
 import downloadTracker from '@server/lib/downloadtracker';
 import ImageProxy from '@server/lib/imageproxy';
 import refreshToken from '@server/lib/refreshToken';
@@ -225,6 +226,21 @@ export const startJobs = (): void => {
         label: 'Jobs',
       });
       downloadTracker.resetDownloadTracker();
+    }),
+  });
+
+  // Search again for the clicked titles that are still missing every 24 hours
+  scheduledJobs.push({
+    id: 'download-retry',
+    name: 'Download Retry',
+    type: 'command',
+    interval: 'hours',
+    cronSchedule: jobs['download-retry'].schedule,
+    job: schedule.scheduleJob(jobs['download-retry'].schedule, () => {
+      logger.info('Starting scheduled job: Download Retry', {
+        label: 'Jobs',
+      });
+      retryDownloads();
     }),
   });
 

@@ -5,12 +5,13 @@ import { MediaType } from '@server/constants/media';
 import { getRepository } from '@server/datasource';
 import Media from '@server/entity/Media';
 import {
-  arrGrabBestRequest,
+  arrDownloadRequest,
   arrReleaseGrabRequest,
-  type ArrGrabBestResponse,
+  type ArrDownloadResponse,
   type ArrRelease,
   type ArrReleasesResponse,
 } from '@server/interfaces/api/releaseInterfaces';
+import { startDownload, type DownloadTarget } from '@server/lib/downloads';
 import { Permission } from '@server/lib/permissions';
 import { getSettings } from '@server/lib/settings';
 import logger from '@server/logger';
@@ -30,7 +31,12 @@ interface RouteError {
   message: string;
 }
 
-type ArrMedia = { serviceName: string; externalServiceId: number } & (
+type ArrMedia = {
+  serviceName: string;
+  externalServiceId: number;
+  /** The title's page in Seerr, when Seerr knows its own address. */
+  url?: string;
+} & (
   | { service: 'radarr'; api: RadarrAPI }
   | { service: 'sonarr'; api: SonarrAPI }
 );
@@ -54,7 +60,7 @@ async function findArrMedia(
     return { status: 404, message: `This title is not in ${arrName} yet.` };
   }
 
-  const { radarr, sonarr } = getSettings();
+  const { main, radarr, sonarr } = getSettings();
   const server = (isMovie ? radarr : sonarr).find(
     (arr) => arr.id === serviceId
   );
@@ -69,7 +75,13 @@ async function findArrMedia(
     apiKey: server.apiKey,
     url: ServarrBase.buildUrl(server, '/api/v3'),
   };
-  const shared = { serviceName: server.name, externalServiceId };
+  const shared = {
+    serviceName: server.name,
+    externalServiceId,
+    url: main.applicationUrl
+      ? `${main.applicationUrl}/${media.mediaType}/${media.tmdbId}`
+      : undefined,
+  };
   return isMovie
     ? { ...shared, service: 'radarr', api: new RadarrAPI(options) }
     : { ...shared, service: 'sonarr', api: new SonarrAPI(options) };
@@ -183,11 +195,11 @@ mediaReleaseRoutes.post<{ id: string }>(
   }
 );
 
-mediaReleaseRoutes.post<{ id: string }, ArrGrabBestResponse>(
-  '/:id/releases/grab-best',
+mediaReleaseRoutes.post<{ id: string }, ArrDownloadResponse>(
+  '/:id/releases/download',
   isAuthenticated(Permission.ADMIN),
   async (req, res, next) => {
-    const body = arrGrabBestRequest.safeParse(req.body ?? {});
+    const body = arrDownloadRequest.safeParse(req.body ?? {});
     if (!body.success) {
       return next({ status: 400, message: z.prettifyError(body.error) });
     }
@@ -197,41 +209,51 @@ mediaReleaseRoutes.post<{ id: string }, ArrGrabBestResponse>(
       return next(arr);
     }
 
-    let outcome: ArrGrabBestResponse;
+    let target: DownloadTarget;
+    switch (arr.service) {
+      case 'radarr':
+        target = {
+          service: arr.service,
+          api: arr.api,
+          movieId: arr.externalServiceId,
+        };
+        break;
+      case 'sonarr':
+        if (body.data.seasonNumber === undefined) {
+          return next({
+            status: 400,
+            message: 'Downloading a show needs a season number.',
+          });
+        }
+        target = {
+          service: arr.service,
+          api: arr.api,
+          seriesId: arr.externalServiceId,
+          seasonNumber: body.data.seasonNumber,
+        };
+        break;
+    }
+
+    let outcome: ArrDownloadResponse;
     try {
-      switch (arr.service) {
-        case 'radarr':
-          outcome = await arr.api.grabBest(arr.externalServiceId);
-          break;
-        case 'sonarr':
-          if (body.data.seasonNumber === undefined) {
-            return next({
-              status: 400,
-              message: 'Grabbing the best of a show needs a season number.',
-            });
-          }
-          outcome = await arr.api.grabBest(
-            arr.externalServiceId,
-            body.data.seasonNumber
-          );
-          break;
-      }
+      outcome = await startDownload(target, body.data.quality, arr.url);
     } catch (e) {
       const message = arrErrorMessage(e);
-      logger.error('Best release grab failed', {
+      logger.error('Download failed to start', {
         label: 'Media',
         mediaId: req.params.id,
         errorMessage: message,
       });
       return next({
         status: 500,
-        message: `${arr.serviceName} could not grab the best release: ${message}`,
+        message: `${arr.serviceName} could not start the download: ${message}`,
       });
     }
 
-    logger.info('Best release search finished', {
+    logger.info('Download clicked', {
       label: 'Media',
       mediaId: req.params.id,
+      quality: body.data.quality,
       seasonNumber: body.data.seasonNumber,
       result: outcome.result,
       titles: outcome.titles,

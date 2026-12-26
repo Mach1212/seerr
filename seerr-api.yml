@@ -7547,11 +7547,11 @@ paths:
           description: The Radarr or Sonarr server that has the title is not configured
         '500':
           description: Radarr or Sonarr could not grab the release
-  /media/{mediaId}/releases/grab-best:
+  /media/{mediaId}/releases/download:
     post:
-      summary: Grab the best release
+      summary: Download a title
       description: |
-        Runs Radarr's automatic search for a movie, or Sonarr's for one season of a show: the search they run by themselves after a failed download. Radarr or Sonarr picks the best releases it would accept and hands them to its download client. Waits up to two minutes for the search to finish.
+        Has Radarr search for a movie, or Sonarr for one season of a show, and download the best release the click accepts. Waits up to two minutes for the search to finish. A title with no such release stays marked in Radarr or Sonarr, and the Download Retry job searches for it again. When there is no Blu-ray remux, the admin gets an email.
 
         Requires the `ADMIN` permission.
       tags:
@@ -7565,19 +7565,25 @@ paths:
           schema:
             type: string
       requestBody:
-        required: false
+        required: true
         content:
           application/json:
             schema:
               type: object
+              required:
+                - quality
               properties:
+                quality:
+                  type: string
+                  enum: [remux, best]
+                  description: remux, only a Blu-ray remux; best, the best release there is
                 is4k:
                   type: boolean
                   example: false
                 seasonNumber:
                   type: integer
                   minimum: 0
-                  description: The season to search. Required for a show.
+                  description: The season to download. Required for a show.
                   example: 1
       responses:
         '200':
@@ -7591,8 +7597,8 @@ paths:
                 properties:
                   result:
                     type: string
-                    enum: [grabbed, none, searching]
-                    description: grabbed, it sent its best releases to the download client; none, it found no release it would grab; searching, it was still searching after two minutes and grabs by itself when it finishes
+                    enum: [grabbed, none, searching, downloading, downloaded]
+                    description: grabbed, it sent the best releases the click accepts to the download client; none, it found no such release; searching, it was still searching after two minutes and grabs by itself when it finishes; downloading, it was downloading the title already; downloaded, it has every file already
                   titles:
                     type: array
                     description: The releases it grabbed, one for a movie or a season pack

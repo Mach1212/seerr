@@ -1,6 +1,9 @@
 import logger from '@server/logger';
 import type { AxiosResponse } from 'axios';
-import ServarrBase, { type AutomaticSearchWait } from './base';
+import ServarrBase, {
+  type ArrTitleEdit,
+  type AutomaticSearchWait,
+} from './base';
 
 export interface SonarrSeason {
   seasonNumber: number;
@@ -22,6 +25,7 @@ interface EpisodeResult {
   title: string;
   airDate: string;
   airDateUtc: string;
+  lastSearchTime?: string;
   overview: string;
   hasFile: boolean;
   monitored: boolean;
@@ -201,6 +205,10 @@ class SonarrAPI extends ServarrBase<{
       { path: '/history/series', params: { seriesId, seasonNumber } },
       wait
     );
+  }
+
+  public async editSeries(seriesId: number, edit: ArrTitleEdit): Promise<void> {
+    await this.axios.put('/series/editor', { seriesIds: [seriesId], ...edit });
   }
 
   public async getSeriesByTvdbId(id: number): Promise<SonarrSeries> {

@@ -1,6 +1,9 @@
 import logger from '@server/logger';
 import type { AxiosResponse } from 'axios';
-import ServarrBase, { type AutomaticSearchWait } from './base';
+import ServarrBase, {
+  type ArrTitleEdit,
+  type AutomaticSearchWait,
+} from './base';
 
 export interface RadarrMovieOptions {
   title: string;
@@ -18,6 +21,8 @@ export interface RadarrMovieOptions {
 export interface RadarrMovie {
   id: number;
   title: string;
+  year: number;
+  lastSearchTime?: string;
   isAvailable: boolean;
   monitored: boolean;
   tmdbId: number;
@@ -119,6 +124,13 @@ class RadarrAPI extends ServarrBase<{ movieId: number }> {
       { path: '/history/movie', params: { movieId } },
       wait
     );
+
+  public editMovie = async (
+    movieId: number,
+    edit: ArrTitleEdit
+  ): Promise<void> => {
+    await this.axios.put('/movie/editor', { movieIds: [movieId], ...edit });
+  };
 
   public async getMovieByTmdbId(id: number): Promise<RadarrMovie> {
     let response: AxiosResponse<RadarrMovie[]>;

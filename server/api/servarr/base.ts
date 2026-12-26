@@ -1,6 +1,6 @@
 import ExternalAPI from '@server/api/externalapi';
 import type {
-  ArrGrabBestResponse,
+  ArrDownloadResponse,
   ArrRelease,
 } from '@server/interfaces/api/releaseInterfaces';
 import type { AvailableCacheIds } from '@server/lib/cache';
@@ -77,6 +77,13 @@ interface QueueItem {
 export interface Tag {
   id: number;
   label: string;
+}
+
+/** What to change of a title in Radarr or Sonarr; the rest stays as it is. */
+export interface ArrTitleEdit {
+  qualityProfileId?: number;
+  tags?: number[];
+  applyTags?: 'add' | 'remove';
 }
 
 interface QueueResponse<QueueItemAppendT> {
@@ -222,6 +229,10 @@ class ServarrBase<QueueItemAppendT> extends ExternalAPI {
     }
   };
 
+  /** Everything it is downloading or importing. `getQueue` reads only the first page. */
+  public getDownloading = async (): Promise<QueueItemAppendT[]> =>
+    (await this.axios.get<QueueItemAppendT[]>('/queue/details')).data;
+
   public getTags = async (): Promise<Tag[]> => {
     try {
       const response = await this.axios.get<Tag[]>(`/tag`);
@@ -247,6 +258,12 @@ class ServarrBase<QueueItemAppendT> extends ExternalAPI {
         cause: e,
       });
     }
+  };
+
+  /** The ID of the tag with this label, which it makes if there is none. */
+  public getTagId = async (label: string): Promise<number> => {
+    const tag = (await this.getTags()).find((tag) => tag.label === label);
+    return (tag ?? (await this.createTag({ label }))).id;
   };
 
   public renameTag = async ({
@@ -306,7 +323,7 @@ class ServarrBase<QueueItemAppendT> extends ExternalAPI {
       pollIntervalMs = COMMAND_POLL_INTERVAL_MS,
       timeoutMs = RELEASE_REQUEST_TIMEOUT_MS,
     }: AutomaticSearchWait = {}
-  ): Promise<ArrGrabBestResponse> {
+  ): Promise<ArrDownloadResponse> {
     const deadline = Date.now() + timeoutMs;
     const {
       data: { id },

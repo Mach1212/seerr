@@ -43,23 +43,30 @@ export const arrReleaseGrabRequest = z.object({
 
 export type ArrReleaseGrabRequest = z.input<typeof arrReleaseGrabRequest>;
 
-/** What Radarr or Sonarr did when asked to grab the best release by itself. */
-export interface ArrGrabBestResponse {
+/** What came of a click that downloads a title. */
+export interface ArrDownloadResponse {
   /**
-   * `grabbed`: it sent the best releases it found to its download client.
-   * `none`: it found no release it would grab.
+   * `grabbed`: Radarr or Sonarr sent the best releases the click accepts to its
+   * download client.
+   * `none`: it found none; the daily retry searches again.
    * `searching`: it was still searching when Seerr stopped waiting; it grabs
    * the best releases by itself when it finishes.
+   * `downloading`: it was downloading the title already.
+   * `downloaded`: it has every file of the title already.
    */
-  result: 'grabbed' | 'none' | 'searching';
+  result: 'grabbed' | 'none' | 'searching' | 'downloading' | 'downloaded';
   /** The releases it grabbed: one for a movie or a season pack. */
   titles?: string[];
 }
 
-export const arrGrabBestRequest = z.object({
+export const arrDownloadRequest = z.object({
+  /** `remux`: only a Blu-ray remux. `best`: the best release there is. */
+  quality: z.enum(['remux', 'best']),
   is4k: z.boolean().default(false),
   /** Required for a show. */
   seasonNumber: z.number().int().nonnegative().optional(),
 });
 
-export type ArrGrabBestRequest = z.input<typeof arrGrabBestRequest>;
+export type ArrDownloadRequest = z.input<typeof arrDownloadRequest>;
+
+export type DownloadQuality = ArrDownloadRequest['quality'];

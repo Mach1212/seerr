@@ -88,6 +88,7 @@ const messages: { [messageName: string]: MessageDescriptor } = defineMessages(
     'sonarr-scan': 'Sonarr Scan',
     'download-sync': 'Download Sync',
     'download-sync-reset': 'Download Sync Reset',
+    'download-retry': 'Download Retry',
     'image-cache-cleanup': 'Image Cache Cleanup',
     'process-blocklisted-tags': 'Process Blocklisted Tags',
     editJobSchedule: 'Modify Job',

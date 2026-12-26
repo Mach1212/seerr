@@ -70,6 +70,7 @@ function fakeRadarrMovie(overrides: Partial<RadarrMovie> = {}): RadarrMovie {
     tmdbId: 550,
     id: 1,
     title: 'Test Movie',
+    year: 2024,
     titleSlug: 'test-movie',
     monitored: true,
     hasFile: true,

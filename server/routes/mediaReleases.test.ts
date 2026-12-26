@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import http from 'node:http';
-import { after, before, beforeEach, describe, it } from 'node:test';
+import { after, before, beforeEach, describe, it, mock } from 'node:test';
 
 import type { ServarrRelease } from '@server/api/servarr/release';
 import { MediaStatus, MediaType } from '@server/constants/media';
 import { getRepository } from '@server/datasource';
 import Media from '@server/entity/Media';
 import type { ArrRelease } from '@server/interfaces/api/releaseInterfaces';
+import { retryDownloads } from '@server/lib/downloads';
+import PreparedEmail from '@server/lib/email';
 import type { DVRSettings } from '@server/lib/settings';
 import { getSettings } from '@server/lib/settings';
 import { checkUser, isAuthenticated } from '@server/middleware/auth';
@@ -52,6 +54,35 @@ const grabHistory: {
   sourceTitle: string;
 }[] = [];
 
+interface FakeTitle {
+  id: number;
+  title: string;
+  qualityProfileId: number;
+  tags: number[];
+}
+interface FakeMovie extends FakeTitle {
+  year: number;
+  hasFile: boolean;
+  isAvailable: boolean;
+  lastSearchTime?: string;
+}
+interface FakeEpisode {
+  id: number;
+  seriesId: number;
+  seasonNumber: number;
+  hasFile: boolean;
+  monitored: boolean;
+  airDateUtc: string;
+  lastSearchTime?: string;
+}
+const BEST = { id: 1, name: 'Best' };
+const REMUX = { id: 2, name: 'Remux' };
+const movies: FakeMovie[] = [];
+const series: FakeTitle[] = [];
+const episodes: FakeEpisode[] = [];
+const downloading: { movieId?: number; episodeId?: number }[] = [];
+const tags: { id: number; label: string }[] = [];
+
 // Radarr's and Sonarr's timestamps are to the second.
 const arrNow = () => new Date().toISOString().replace(/\.\d+Z$/, 'Z');
 
@@ -87,6 +118,50 @@ const fakeArr = http.createServer(async (req, res) => {
 
   if (url.searchParams.get('apikey') !== ARR_API_KEY) {
     return reply(401, { message: 'Unauthorized' });
+  }
+  const lists: Record<string, unknown> = {
+    '/api/v3/movie': movies,
+    '/api/v3/series': series,
+    '/api/v3/episode': episodes,
+    '/api/v3/queue/details': downloading,
+    '/api/v3/qualityProfile': [BEST, REMUX],
+    '/api/v3/tag': tags,
+  };
+  if (req.method === 'GET' && url.pathname in lists) {
+    return reply(200, lists[url.pathname]);
+  }
+  const [, kind, id] =
+    /^\/api\/v3\/(movie|series)\/(\d+)$/.exec(url.pathname) ?? [];
+  if (kind) {
+    const titles: FakeTitle[] = kind === 'movie' ? movies : series;
+    const title = titles.find((title) => title.id === Number(id));
+    return title ? reply(200, title) : reply(404, { message: 'NotFound' });
+  }
+  if (url.pathname === '/api/v3/tag' && req.method === 'POST') {
+    const { label }: { label: string } = JSON.parse(await readBody(req));
+    const tag = { id: tags.length + 1, label };
+    tags.push(tag);
+    return reply(201, tag);
+  }
+  if (url.pathname.endsWith('/editor') && req.method === 'PUT') {
+    const edit: {
+      movieIds?: number[];
+      seriesIds?: number[];
+      qualityProfileId?: number;
+      tags: number[];
+      applyTags: 'add' | 'remove';
+    } = JSON.parse(await readBody(req));
+    const edited = edit.movieIds
+      ? movies.filter((movie) => edit.movieIds?.includes(movie.id))
+      : series.filter((show) => edit.seriesIds?.includes(show.id));
+    for (const title of edited) {
+      title.qualityProfileId = edit.qualityProfileId ?? title.qualityProfileId;
+      title.tags = title.tags.filter((tag) => !edit.tags.includes(tag));
+      if (edit.applyTags === 'add') {
+        title.tags.push(...edit.tags);
+      }
+    }
+    return reply(202, edited);
   }
   if (url.pathname === '/api/v3/command' && req.method === 'POST') {
     const { name, ...target }: { name: string } & SearchTarget = JSON.parse(
@@ -192,6 +267,45 @@ function release(
   };
 }
 
+function addMovie(id: number, overrides: Partial<FakeMovie> = {}): FakeMovie {
+  const movie = {
+    id,
+    title: `Movie ${id}`,
+    year: 1982,
+    qualityProfileId: BEST.id,
+    tags: [],
+    hasFile: false,
+    isAvailable: true,
+    ...overrides,
+  };
+  movies.push(movie);
+  return movie;
+}
+
+function addSeason(
+  show: FakeTitle,
+  seasonNumber: number,
+  overrides: Partial<FakeEpisode> = {}
+) {
+  if (!series.includes(show)) {
+    series.push(show);
+  }
+  for (let i = 0; i < EPISODES_PER_SEASON; i++) {
+    episodes.push({
+      id: episodes.length + 1,
+      seriesId: show.id,
+      seasonNumber,
+      hasFile: false,
+      monitored: true,
+      airDateUtc: '2004-10-18T02:00:00Z',
+      ...overrides,
+    });
+  }
+}
+
+const labels = (title: FakeTitle) =>
+  title.tags.map((id) => tags.find((tag) => tag.id === id)?.label);
+
 function arrServer(id: number, name: string, apiKey: string): DVRSettings {
   return {
     id,
@@ -295,6 +409,8 @@ after(() => {
 
 setupTestDb();
 
+const sendMail = mock.method(PreparedEmail.prototype, 'send', async () => ({}));
+
 beforeEach(() => {
   searches.clear();
   releaseCache.clear();
@@ -304,8 +420,14 @@ beforeEach(() => {
   commandsRun.length = 0;
   commands.clear();
   grabHistory.length = 0;
+  for (const list of [movies, series, episodes, downloading, tags]) {
+    list.length = 0;
+  }
+  sendMail.mock.resetCalls();
 
   const settings = getSettings();
+  settings.main.applicationUrl = 'https://seerr.test';
+  settings.notifications.agents.email.options.smtpHost = 'smtp.seerr.test';
   settings.network.apiRequestTimeout = defaultApiRequestTimeout;
   settings.radarr = [
     {
@@ -478,47 +600,68 @@ describe('POST /media/:id/releases/grab', () => {
   });
 });
 
-describe('POST /media/:id/releases/grab-best', () => {
-  it('runs the automatic search of the Radarr server that has the movie and answers with what it grabbed', async () => {
-    const movie = await seedMedia(MediaType.MOVIE, 1, 12);
+describe('POST /media/:id/releases/download', () => {
+  const REMUX_RELEASE = 'Tron.1982.2160p.BluRay.REMUX.DV-GROUP';
+
+  it('downloads only a remux, and marks the movie as clicked', async () => {
+    const media = await seedMedia(MediaType.MOVIE, 1, 12);
+    const movie = addMovie(12);
     grabHistory.push({
       movieId: 12,
       date: '2026-11-26T15:42:22Z',
       sourceTitle: 'Tron.1982.1080p.WEB-DL-VegaMovies',
     });
-    nextSearch = {
-      status: 'completed',
-      grab: 'Tron.1982.2160p.BluRay.REMUX.DV-UHDMovies',
-    };
+    nextSearch = { status: 'completed', grab: REMUX_RELEASE };
     const admin = await loginAs('admin@seerr.dev');
 
     const res = await admin
-      .post(`/media/${movie.id}/releases/grab-best`)
-      .send({ is4k: false });
+      .post(`/media/${media.id}/releases/download`)
+      .send({ quality: 'remux' });
 
     assert.deepStrictEqual(
       { status: res.status, body: res.body, commandsRun },
       {
         status: 200,
-        body: {
-          result: 'grabbed',
-          titles: ['Tron.1982.2160p.BluRay.REMUX.DV-UHDMovies'],
-        },
+        body: { result: 'grabbed', titles: [REMUX_RELEASE] },
         commandsRun: [{ name: 'MoviesSearch', movieIds: [12] }],
       }
     );
+    assert.strictEqual(movie.qualityProfileId, REMUX.id);
+    assert.deepStrictEqual(labels(movie), ['download']);
+    assert.strictEqual(sendMail.mock.callCount(), 0);
   });
 
-  it('answers none when Radarr grabs nothing, whatever it grabbed before', async () => {
-    const movie = await seedMedia(MediaType.MOVIE, 1, 12);
-    grabHistory.push({
-      movieId: 12,
-      date: '2026-11-26T15:42:22Z',
-      sourceTitle: 'Tron.1982.1080p.WEB-DL-VegaMovies',
+  it('mails the admin when there is no remux, and keeps the movie clicked', async () => {
+    const media = await seedMedia(MediaType.MOVIE, 1, 12);
+    const movie = addMovie(12, { title: 'Tron' });
+    const admin = await loginAs('admin@seerr.dev');
+
+    const res = await admin
+      .post(`/media/${media.id}/releases/download`)
+      .send({ quality: 'remux' });
+
+    assert.deepStrictEqual(res.body, { result: 'none' });
+    assert.deepStrictEqual(labels(movie), ['download']);
+    assert.strictEqual(sendMail.mock.callCount(), 1);
+    const [{ message }] = sendMail.mock.calls[0].arguments as unknown as [
+      { message: { to: string; subject: string; text: string } },
+    ];
+    assert.strictEqual(message.to, 'admin@seerr.dev');
+    assert.match(message.subject, /Tron \(1982\)/);
+    assert.match(message.text, /https:\/\/seerr\.test\/movie\/12/);
+  });
+
+  it('answers when the mail that there is no remux cannot be sent', async () => {
+    const media = await seedMedia(MediaType.MOVIE, 1, 12);
+    addMovie(12);
+    sendMail.mock.mockImplementationOnce(async () => {
+      throw new Error('SMTP connection timed out');
     });
     const admin = await loginAs('admin@seerr.dev');
 
-    const res = await admin.post(`/media/${movie.id}/releases/grab-best`);
+    const res = await admin
+      .post(`/media/${media.id}/releases/download`)
+      .send({ quality: 'remux' });
 
     assert.deepStrictEqual(
       { status: res.status, body: res.body },
@@ -526,8 +669,46 @@ describe('POST /media/:id/releases/grab-best', () => {
     );
   });
 
+  it('accepts any release for download best, and mails nothing when there is none', async () => {
+    const media = await seedMedia(MediaType.MOVIE, 1, 12);
+    const movie = addMovie(12, { qualityProfileId: REMUX.id });
+    const admin = await loginAs('admin@seerr.dev');
+
+    const res = await admin
+      .post(`/media/${media.id}/releases/download`)
+      .send({ quality: 'best' });
+
+    assert.deepStrictEqual(res.body, { result: 'none' });
+    assert.strictEqual(movie.qualityProfileId, BEST.id);
+    assert.deepStrictEqual(labels(movie), ['download']);
+    assert.strictEqual(sendMail.mock.callCount(), 0);
+  });
+
+  it('does not search for a movie that is downloaded or downloading', async () => {
+    const downloaded = await seedMedia(MediaType.MOVIE, 1, 12);
+    const queued = await seedMedia(MediaType.MOVIE, 1, 13);
+    addMovie(12, { hasFile: true });
+    addMovie(13);
+    downloading.push({ movieId: 13 });
+    const admin = await loginAs('admin@seerr.dev');
+
+    const results = [];
+    for (const media of [downloaded, queued]) {
+      const res = await admin
+        .post(`/media/${media.id}/releases/download`)
+        .send({ quality: 'remux' });
+      results.push(res.body.result);
+    }
+
+    assert.deepStrictEqual(
+      { results, commandsRun, tags },
+      { results: ['downloaded', 'downloading'], commandsRun: [], tags: [] }
+    );
+  });
+
   it("passes on why Radarr's search failed, without the stack", async () => {
-    const movie = await seedMedia(MediaType.MOVIE, 1, 12);
+    const media = await seedMedia(MediaType.MOVIE, 1, 12);
+    addMovie(12);
     nextSearch = {
       status: 'failed',
       exception:
@@ -536,8 +717,8 @@ describe('POST /media/:id/releases/grab-best', () => {
     const admin = await loginAs('admin@seerr.dev');
 
     const res = await admin
-      .post(`/media/${movie.id}/releases/grab-best`)
-      .send({});
+      .post(`/media/${media.id}/releases/download`)
+      .send({ quality: 'remux' });
 
     assert.strictEqual(res.status, 500);
     assert.match(
@@ -546,17 +727,20 @@ describe('POST /media/:id/releases/grab-best', () => {
     );
   });
 
-  it('runs the automatic search of the season in Sonarr and answers with each release it grabbed once', async () => {
-    const show = await seedMedia(MediaType.TV, 0, 9);
+  it('downloads one season of a show, and marks that season as clicked', async () => {
+    const media = await seedMedia(MediaType.TV, 0, 9);
+    const show = { id: 9, title: 'Show', qualityProfileId: BEST.id, tags: [] };
+    addSeason(show, 1, { hasFile: true });
+    addSeason(show, 2);
     nextSearch = {
       status: 'completed',
-      grab: 'Battlestar.Galactica.S01.1080p.BluRay.H.265-4KHDHub',
+      grab: 'Battlestar.Galactica.S02.1080p.BluRay.REMUX-GROUP',
     };
     const admin = await loginAs('admin@seerr.dev');
 
     const res = await admin
-      .post(`/media/${show.id}/releases/grab-best`)
-      .send({ seasonNumber: 1 });
+      .post(`/media/${media.id}/releases/download`)
+      .send({ quality: 'remux', seasonNumber: 2 });
 
     assert.deepStrictEqual(
       { status: res.status, body: res.body, commandsRun },
@@ -564,11 +748,13 @@ describe('POST /media/:id/releases/grab-best', () => {
         status: 200,
         body: {
           result: 'grabbed',
-          titles: ['Battlestar.Galactica.S01.1080p.BluRay.H.265-4KHDHub'],
+          titles: ['Battlestar.Galactica.S02.1080p.BluRay.REMUX-GROUP'],
         },
-        commandsRun: [{ name: 'SeasonSearch', seriesId: 9, seasonNumber: 1 }],
+        commandsRun: [{ name: 'SeasonSearch', seriesId: 9, seasonNumber: 2 }],
       }
     );
+    assert.strictEqual(show.qualityProfileId, REMUX.id);
+    assert.deepStrictEqual(labels(show), ['download-s2']);
   });
 
   it('refuses a show without a season', async () => {
@@ -576,13 +762,82 @@ describe('POST /media/:id/releases/grab-best', () => {
     const admin = await loginAs('admin@seerr.dev');
 
     const res = await admin
-      .post(`/media/${show.id}/releases/grab-best`)
-      .send({});
+      .post(`/media/${show.id}/releases/download`)
+      .send({ quality: 'remux' });
 
     assert.deepStrictEqual(
       { status: res.status, commandsRun },
       { status: 400, commandsRun: [] }
     );
+  });
+});
+
+// The first Radarr server refuses Seerr's key, so each of these also shows that
+// one failing server does not stop the others.
+describe('retryDownloads', () => {
+  const CLICKED = 1;
+
+  beforeEach(() => {
+    tags.push({ id: CLICKED, label: 'download' });
+  });
+
+  it('searches only for clicked movies that are out and still missing', async () => {
+    addMovie(1);
+    addMovie(2, { tags: [CLICKED] });
+    addMovie(3, { tags: [CLICKED], isAvailable: false });
+    addMovie(4, { tags: [CLICKED] });
+    downloading.push({ movieId: 4 });
+
+    await retryDownloads();
+
+    assert.deepStrictEqual(commandsRun, [
+      { name: 'MoviesSearch', movieIds: [2] },
+    ]);
+  });
+
+  it('forgets the click once the movie is downloaded', async () => {
+    const movie = addMovie(1, { tags: [CLICKED], hasFile: true });
+
+    await retryDownloads();
+
+    assert.deepStrictEqual(
+      { tags: movie.tags, commandsRun },
+      { tags: [], commandsRun: [] }
+    );
+  });
+
+  it('searches for the 10 titles that have gone longest without a search', async () => {
+    for (let id = 1; id <= 11; id++) {
+      const day = String(id).padStart(2, '0');
+      addMovie(id, {
+        tags: [CLICKED],
+        lastSearchTime: `2026-12-${day}T06:00:00Z`,
+      });
+    }
+    addMovie(12, { tags: [CLICKED] });
+
+    await retryDownloads();
+
+    assert.deepStrictEqual(
+      commandsRun.map(
+        (command) => 'movieIds' in command && command.movieIds[0]
+      ),
+      [12, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    );
+  });
+
+  it('searches only for the clicked seasons of a show, once they have aired', async () => {
+    tags.push({ id: 2, label: 'download-s2' }, { id: 3, label: 'download-s3' });
+    const show = { id: 9, title: 'Show', qualityProfileId: 1, tags: [2, 3] };
+    addSeason(show, 1);
+    addSeason(show, 2);
+    addSeason(show, 3, { airDateUtc: '2999-01-01T00:00:00Z' });
+
+    await retryDownloads();
+
+    assert.deepStrictEqual(commandsRun, [
+      { name: 'SeasonSearch', seriesId: 9, seasonNumber: 2 },
+    ]);
   });
 });
 
@@ -595,8 +850,10 @@ describe('the release routes', () => {
       agent
         .post(`/media/${mediaId}/releases/grab`)
         .send({ guid: 'remux', indexerId: 1 }),
-    'grab the best release': (agent: Agent, mediaId: number) =>
-      agent.post(`/media/${mediaId}/releases/grab-best`).send({}),
+    download: (agent: Agent, mediaId: number) =>
+      agent
+        .post(`/media/${mediaId}/releases/download`)
+        .send({ quality: 'best' }),
   };
 
   for (const [name, send] of Object.entries(routes)) {
