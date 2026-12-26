@@ -1,4 +1,7 @@
-import ServarrBase, { type ArrTitleEdit } from '@server/api/servarr/base';
+import ServarrBase, {
+  type ArrTitleEdit,
+  type ServarrGrab,
+} from '@server/api/servarr/base';
 import RadarrAPI from '@server/api/servarr/radarr';
 import SonarrAPI from '@server/api/servarr/sonarr';
 import { getRepository } from '@server/datasource';
@@ -13,14 +16,18 @@ import { getSettings } from '@server/lib/settings';
 import logger from '@server/logger';
 import validator from 'validator';
 
-export type DownloadTarget =
+export type DownloadTarget = {
+  /** The ID of the Radarr or Sonarr server in Seerr's settings. */
+  serverId: number;
+} & (
   | { service: 'radarr'; api: RadarrAPI; movieId: number }
   | {
       service: 'sonarr';
       api: SonarrAPI;
       seriesId: number;
       seasonNumber: number;
-    };
+    }
+);
 
 interface DownloadState {
   title: string;
@@ -43,11 +50,23 @@ const SEASON_TAG = /^download-s(\d+)$/;
 /** Free indexer accounts allow few searches a day, so a retry leaves most of them. */
 const RETRY_BATCH = 10;
 
+/**
+ * Radarr and Sonarr read their download clients every minute, and list a release
+ * they grabbed among their downloads only after that.
+ */
+const UNLISTED_GRAB_MS = 60_000;
+
+/** The titles being searched for now, so that no second search grabs one too. */
+const searching = new Set<string>();
+
 const tagLabel = (target: DownloadTarget): string =>
   target.service === 'radarr' ? MOVIE_TAG : `download-s${target.seasonNumber}`;
 
 const searchedAt = (time: string | undefined): number =>
   time ? Date.parse(time) : 0;
+
+const grabbedJustNow = (grabs: ServarrGrab[]): boolean =>
+  grabs.some(({ date }) => Date.now() - Date.parse(date) < UNLISTED_GRAB_MS);
 
 function editTitle(target: DownloadTarget, edit: ArrTitleEdit): Promise<void> {
   return target.service === 'radarr'
@@ -65,11 +84,15 @@ async function readState(target: DownloadTarget): Promise<DownloadState> {
   if (target.service === 'radarr') {
     const movie = await target.api.getMovie({ id: target.movieId });
     const queue = await target.api.getDownloading();
+    const grabs = await target.api.getGrabs(movie.id);
 
     let status: DownloadState['status'] = 'unreleased';
     if (movie.hasFile) {
       status = 'downloaded';
-    } else if (queue.some((item) => item.movieId === movie.id)) {
+    } else if (
+      queue.some((item) => item.movieId === movie.id) ||
+      grabbedJustNow(grabs)
+    ) {
       status = 'downloading';
     } else if (movie.isAvailable) {
       status = 'missing';
@@ -87,6 +110,7 @@ async function readState(target: DownloadTarget): Promise<DownloadState> {
     (episode) => episode.seasonNumber === target.seasonNumber
   );
   const queue = await target.api.getDownloading();
+  const grabs = await target.api.getGrabs(target.seriesId, target.seasonNumber);
   const downloading = new Set(queue.map((item) => item.episodeId));
   const withoutFile = episodes.filter((episode) => !episode.hasFile);
   const missing = withoutFile.filter(
@@ -97,7 +121,10 @@ async function readState(target: DownloadTarget): Promise<DownloadState> {
   let status: DownloadState['status'] = 'unreleased';
   if (episodes.length > 0 && withoutFile.length === 0) {
     status = 'downloaded';
-  } else if (withoutFile.some((episode) => downloading.has(episode.id))) {
+  } else if (
+    withoutFile.some((episode) => downloading.has(episode.id)) ||
+    grabbedJustNow(grabs)
+  ) {
     status = 'downloading';
   } else if (missing.length > 0) {
     status = 'missing';
@@ -149,6 +176,33 @@ async function mailNoRemux(title: string, url?: string): Promise<void> {
 }
 
 /**
+ * Searches for a title and grabs its best releases, unless it is downloaded,
+ * downloading or being searched for already.
+ */
+async function download(
+  target: DownloadTarget,
+  prepare?: () => Promise<void>
+): Promise<ArrDownloadResponse & { title?: string }> {
+  const id = target.service === 'radarr' ? target.movieId : target.seriesId;
+  const key = `${target.service} ${target.serverId} ${id} ${tagLabel(target)}`;
+  if (searching.has(key)) {
+    return { result: 'searching' };
+  }
+
+  searching.add(key);
+  try {
+    const { status, title } = await readState(target);
+    if (status === 'downloaded' || status === 'downloading') {
+      return { result: status, title };
+    }
+    await prepare?.();
+    return { ...(await search(target)), title };
+  } finally {
+    searching.delete(key);
+  }
+}
+
+/**
  * The admin's click on a title: has Radarr or Sonarr grab the best release the
  * click accepts, now or on a later daily retry.
  */
@@ -157,26 +211,22 @@ export async function startDownload(
   quality: DownloadQuality,
   url?: string
 ): Promise<ArrDownloadResponse> {
-  const { status, title } = await readState(target);
-  if (status === 'downloaded' || status === 'downloading') {
-    return { result: status };
-  }
-
-  const profileName = PROFILE_NAMES[quality];
-  const profile = (await target.api.getProfiles()).find(
-    ({ name }) => name === profileName
-  );
-  if (!profile) {
-    throw new Error(`There is no quality profile named ${profileName}.`);
-  }
-  await editTitle(target, {
-    qualityProfileId: profile.id,
-    tags: [await target.api.getTagId(tagLabel(target))],
-    applyTags: 'add',
+  const { title, ...outcome } = await download(target, async () => {
+    const profileName = PROFILE_NAMES[quality];
+    const profile = (await target.api.getProfiles()).find(
+      ({ name }) => name === profileName
+    );
+    if (!profile) {
+      throw new Error(`There is no quality profile named ${profileName}.`);
+    }
+    await editTitle(target, {
+      qualityProfileId: profile.id,
+      tags: [await target.api.getTagId(tagLabel(target))],
+      applyTags: 'add',
+    });
   });
 
-  const outcome = await search(target);
-  if (quality === 'remux' && outcome.result === 'none') {
+  if (quality === 'remux' && outcome.result === 'none' && title) {
     await mailNoRemux(title, url);
   }
   return outcome;
@@ -195,7 +245,12 @@ async function findClickedMovies(
   }
   return (await api.getMovies())
     .filter((movie) => movie.tags.includes(tag.id))
-    .map((movie) => ({ service: 'radarr', api, movieId: movie.id }));
+    .map((movie) => ({
+      service: 'radarr',
+      serverId: server.id,
+      api,
+      movieId: movie.id,
+    }));
 }
 
 async function findClickedSeasons(
@@ -221,7 +276,13 @@ async function findClickedSeasons(
     for (const tag of tags) {
       const seasonNumber = seasons.get(tag);
       if (seriesId !== undefined && seasonNumber !== undefined) {
-        targets.push({ service: 'sonarr', api, seriesId, seasonNumber });
+        targets.push({
+          service: 'sonarr',
+          serverId: server.id,
+          api,
+          seriesId,
+          seasonNumber,
+        });
       }
     }
   }
@@ -281,12 +342,13 @@ export async function retryDownloads(): Promise<void> {
   missing.sort((a, b) => a.state.lastSearched - b.state.lastSearched);
   for (const { target, state } of missing.slice(0, RETRY_BATCH)) {
     try {
-      const { result, titles } = await search(target);
+      const { result, titles, reason } = await download(target);
       logger.info('Searched again for a clicked title', {
         label: 'Downloads',
         title: state.title,
         result,
         titles,
+        reason,
       });
     } catch (e) {
       logFailure('Failed to search again for a clicked title', e, {

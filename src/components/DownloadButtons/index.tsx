@@ -26,6 +26,8 @@ const messages = defineMessages('components.DownloadButtons', {
     'There is no Blu-ray remux yet. Seerr searches again every day and downloads one when it appears.',
   noRelease:
     '{arr} found no release it would download. Seerr searches again every day.',
+  blocked:
+    '{arr} could not check everything, so there may still be a release. An indexer may have reached its daily limit. Seerr searches again every day.',
   searching:
     '{arr} is still searching. It downloads the best release by itself when it finishes.',
   downloading: '{arr} is already downloading this.',
@@ -55,7 +57,7 @@ const DownloadButtons = ({
   const arr = mediaType === 'movie' ? 'Radarr' : 'Sonarr';
 
   const describe = (
-    { result, titles = [] }: ArrDownloadResponse,
+    { result, titles = [], reason }: ArrDownloadResponse,
     quality: DownloadQuality
   ): {
     text: React.ReactNode;
@@ -85,6 +87,18 @@ const DownloadButtons = ({
           text: intl.formatMessage(
             quality === 'remux' ? messages.noRemux : messages.noRelease,
             { arr }
+          ),
+        };
+      case 'blocked':
+        return {
+          appearance: 'warning',
+          text: (
+            <>
+              {intl.formatMessage(messages.blocked, { arr })}
+              <span className="mt-1 block break-words text-xs text-gray-400">
+                {reason}
+              </span>
+            </>
           ),
         };
       case 'searching':

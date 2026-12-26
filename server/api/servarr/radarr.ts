@@ -125,6 +125,9 @@ class RadarrAPI extends ServarrBase<{ movieId: number }> {
       wait
     );
 
+  public getGrabs = (movieId: number) =>
+    this.readGrabs({ path: '/history/movie', params: { movieId } });
+
   public editMovie = async (
     movieId: number,
     edit: ArrTitleEdit

@@ -114,8 +114,36 @@ interface ServarrCommand {
   exception?: string | null;
 }
 
+/** What Seerr reads of a problem Radarr's or Sonarr's health check reports. */
+interface ServarrHealth {
+  source: string;
+  message: string;
+}
+
+/** What Seerr reads of a line in Radarr's or Sonarr's log. */
+interface ServarrLogLine {
+  time: string;
+  logger: string;
+  message: string;
+}
+
+/** A health check also asks servers on the internet, which can hang. */
+const HEALTH_CHECK_TIMEOUT_MS = 15000;
+
+/** The health checks that name the indexers it stopped asking for a while. */
+const BLOCKED_INDEXER_CHECKS = [
+  'IndexerStatusCheck',
+  'IndexerLongTermStatusCheck',
+];
+
+/** Where the history keeps the grabs of one title. */
+interface GrabHistory {
+  path: string;
+  params: Record<string, number>;
+}
+
 /** What Seerr reads of a grab in Radarr's or Sonarr's history. */
-interface ServarrGrab {
+export interface ServarrGrab {
   /** To the second. */
   date: string;
   sourceTitle: string;
@@ -310,6 +338,80 @@ class ServarrBase<QueueItemAppendT> extends ExternalAPI {
     return response.data.map(toArrRelease);
   }
 
+  /** Runs a command to its end, or returns undefined when it takes too long. */
+  private async runToEnd(
+    command: { name: string } & Record<string, unknown>,
+    {
+      pollIntervalMs = COMMAND_POLL_INTERVAL_MS,
+      timeoutMs = RELEASE_REQUEST_TIMEOUT_MS,
+    }: AutomaticSearchWait
+  ): Promise<ServarrCommand | undefined> {
+    const deadline = Date.now() + timeoutMs;
+    const {
+      data: { id },
+    } = await this.axios.post<ServarrCommand>('/command', command);
+    const read = async () =>
+      (await this.axios.get<ServarrCommand>(`/command/${id}`)).data;
+
+    let state = await read();
+    while (state.status === 'queued' || state.status === 'started') {
+      if (Date.now() >= deadline) {
+        return undefined;
+      }
+      await sleep(pollIntervalMs);
+      state = await read();
+    }
+    return state;
+  }
+
+  protected async readGrabs({
+    path,
+    params,
+  }: GrabHistory): Promise<ServarrGrab[]> {
+    const response = await this.axios.get<ServarrGrab[]>(path, {
+      params: { ...params, eventType: 'grabbed' },
+    });
+    return response.data;
+  }
+
+  /**
+   * Why a search that grabbed nothing does not show that there is no release:
+   * an indexer it could not ask, or one that would not hand over a release it
+   * found, as when the account's downloads for the day are used up.
+   */
+  private async findBlock(
+    since: number,
+    { pollIntervalMs }: AutomaticSearchWait
+  ): Promise<string | undefined> {
+    await this.runToEnd(
+      { name: 'CheckHealth' },
+      { pollIntervalMs, timeoutMs: HEALTH_CHECK_TIMEOUT_MS }
+    );
+    const { data: problems } = await this.axios.get<ServarrHealth[]>('/health');
+    const blocked = problems.find(({ source }) =>
+      BLOCKED_INDEXER_CHECKS.includes(source)
+    );
+    if (blocked) {
+      return blocked.message;
+    }
+
+    const { data: log } = await this.axios.get<{ records: ServarrLogLine[] }>(
+      '/log',
+      {
+        params: {
+          level: 'warn',
+          pageSize: 50,
+          sortKey: 'time',
+          sortDirection: 'descending',
+        },
+      }
+    );
+    return log.records.find(
+      ({ logger, time }) =>
+        logger === 'ProcessDownloadDecisions' && Date.parse(time) >= since
+    )?.message;
+  }
+
   /**
    * Runs one of Radarr's or Sonarr's automatic searches, the kind they run by
    * themselves after a failed download: they grab the best releases they would
@@ -318,28 +420,13 @@ class ServarrBase<QueueItemAppendT> extends ExternalAPI {
    */
   protected async automaticSearch(
     command: { name: string } & Record<string, unknown>,
-    history: { path: string; params: Record<string, number> },
-    {
-      pollIntervalMs = COMMAND_POLL_INTERVAL_MS,
-      timeoutMs = RELEASE_REQUEST_TIMEOUT_MS,
-    }: AutomaticSearchWait = {}
+    history: GrabHistory,
+    wait: AutomaticSearchWait = {}
   ): Promise<ArrDownloadResponse> {
-    const deadline = Date.now() + timeoutMs;
-    const {
-      data: { id },
-    } = await this.axios.post<ServarrCommand>('/command', command);
-    const readSearch = async () =>
-      (await this.axios.get<ServarrCommand>(`/command/${id}`)).data;
-
-    let search = await readSearch();
-    while (search.status === 'queued' || search.status === 'started') {
-      if (Date.now() >= deadline) {
-        return { result: 'searching' };
-      }
-      await sleep(pollIntervalMs);
-      search = await readSearch();
+    const search = await this.runToEnd(command, wait);
+    if (!search) {
+      return { result: 'searching' };
     }
-
     if (search.status !== 'completed') {
       // An exception's first line is its type and message; the rest is the stack.
       const reason = search.exception?.split('\n', 1)[0] || search.message;
@@ -348,9 +435,7 @@ class ServarrBase<QueueItemAppendT> extends ExternalAPI {
       );
     }
 
-    const { data: grabs } = await this.axios.get<ServarrGrab[]>(history.path, {
-      params: { ...history.params, eventType: 'grabbed' },
-    });
+    const grabs = await this.readGrabs(history);
     const queued = Date.parse(search.queued);
     // Sonarr records a grab once for each episode the release holds.
     const titles = [
@@ -362,9 +447,11 @@ class ServarrBase<QueueItemAppendT> extends ExternalAPI {
       ),
     ];
 
-    return titles.length > 0
-      ? { result: 'grabbed', titles }
-      : { result: 'none' };
+    if (titles.length > 0) {
+      return { result: 'grabbed', titles };
+    }
+    const reason = await this.findBlock(queued, wait);
+    return reason ? { result: 'blocked', reason } : { result: 'none' };
   }
 
   protected async runCommand(

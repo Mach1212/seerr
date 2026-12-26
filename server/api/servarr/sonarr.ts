@@ -207,6 +207,13 @@ class SonarrAPI extends ServarrBase<{
     );
   }
 
+  public getGrabs(seriesId: number, seasonNumber: number) {
+    return this.readGrabs({
+      path: '/history/series',
+      params: { seriesId, seasonNumber },
+    });
+  }
+
   public async editSeries(seriesId: number, edit: ArrTitleEdit): Promise<void> {
     await this.axios.put('/series/editor', { seriesIds: [seriesId], ...edit });
   }

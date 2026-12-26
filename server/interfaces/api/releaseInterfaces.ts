@@ -48,13 +48,24 @@ export interface ArrDownloadResponse {
   /**
    * `grabbed`: Radarr or Sonarr sent the best releases the click accepts to its
    * download client.
-   * `none`: it found none; the daily retry searches again.
-   * `searching`: it was still searching when Seerr stopped waiting; it grabs
-   * the best releases by itself when it finishes.
+   * `none`: it asked every indexer and found none; the daily retry searches
+   * again.
+   * `blocked`: it grabbed none, but could not ask every indexer or could not
+   * get a release it found, so there may be one; the daily retry searches again.
+   * `searching`: it was still searching, for this click or an earlier one; it
+   * grabs the best releases by itself when it finishes.
    * `downloading`: it was downloading the title already.
    * `downloaded`: it has every file of the title already.
    */
-  result: 'grabbed' | 'none' | 'searching' | 'downloading' | 'downloaded';
+  result:
+    | 'grabbed'
+    | 'none'
+    | 'blocked'
+    | 'searching'
+    | 'downloading'
+    | 'downloaded';
+  /** For `blocked`: what Radarr or Sonarr says about it. */
+  reason?: string;
   /** The releases it grabbed: one for a movie or a season pack. */
   titles?: string[];
 }

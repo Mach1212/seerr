@@ -7597,8 +7597,20 @@ paths:
                 properties:
                   result:
                     type: string
-                    enum: [grabbed, none, searching, downloading, downloaded]
-                    description: grabbed, it sent the best releases the click accepts to the download client; none, it found no such release; searching, it was still searching after two minutes and grabs by itself when it finishes; downloading, it was downloading the title already; downloaded, it has every file already
+                    enum:
+                      [
+                        grabbed,
+                        none,
+                        blocked,
+                        searching,
+                        downloading,
+                        downloaded,
+                      ]
+                    description: grabbed, it sent the best releases the click accepts to the download client; none, it asked every indexer and found no such release; blocked, it grabbed none but could not ask every indexer or could not get a release it found; searching, it was still searching, for this click or an earlier one, and grabs by itself when it finishes; downloading, it was downloading the title already; downloaded, it has every file already
+                  reason:
+                    type: string
+                    description: For blocked, what Radarr or Sonarr says about it
+                    example: 'Indexers unavailable due to failures: NzbNoob'
                   titles:
                     type: array
                     description: The releases it grabbed, one for a movie or a season pack

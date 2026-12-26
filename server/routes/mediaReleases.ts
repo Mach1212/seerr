@@ -32,6 +32,7 @@ interface RouteError {
 }
 
 type ArrMedia = {
+  serverId: number;
   serviceName: string;
   externalServiceId: number;
   /** The title's page in Seerr, when Seerr knows its own address. */
@@ -76,6 +77,7 @@ async function findArrMedia(
     url: ServarrBase.buildUrl(server, '/api/v3'),
   };
   const shared = {
+    serverId: server.id,
     serviceName: server.name,
     externalServiceId,
     url: main.applicationUrl
@@ -214,6 +216,7 @@ mediaReleaseRoutes.post<{ id: string }, ArrDownloadResponse>(
       case 'radarr':
         target = {
           service: arr.service,
+          serverId: arr.serverId,
           api: arr.api,
           movieId: arr.externalServiceId,
         };
@@ -227,6 +230,7 @@ mediaReleaseRoutes.post<{ id: string }, ArrDownloadResponse>(
         }
         target = {
           service: arr.service,
+          serverId: arr.serverId,
           api: arr.api,
           seriesId: arr.externalServiceId,
           seasonNumber: body.data.seasonNumber,
@@ -257,6 +261,7 @@ mediaReleaseRoutes.post<{ id: string }, ArrDownloadResponse>(
       seasonNumber: body.data.seasonNumber,
       result: outcome.result,
       titles: outcome.titles,
+      reason: outcome.reason,
       userId: req.user?.id,
     });
     return res.status(200).json(outcome);

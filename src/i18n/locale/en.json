@@ -150,6 +150,7 @@
   "components.DiscoverTvUpcoming.upcomingtv": "Upcoming Series",
   "components.DownloadBlock.estimatedtime": "Estimated {time}",
   "components.DownloadBlock.formattedTitle": "{title}: Season {seasonNumber} Episode {episodeNumber}",
+  "components.DownloadButtons.blocked": "{arr} could not check everything, so there may still be a release. An indexer may have reached its daily limit. Seerr searches again every day.",
   "components.DownloadButtons.downloadBest": "Download Best",
   "components.DownloadButtons.downloadBestHint": "Takes the best release there is now, remux or not.",
   "components.DownloadButtons.downloadRemux": "Download Remux",

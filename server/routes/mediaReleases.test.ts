@@ -39,6 +39,12 @@ type SearchTarget =
   | { seriesId: number; seasonNumber: number };
 
 let nextSearch: AutomaticSearch = { status: 'completed' };
+/** Called when a search starts, which ends only once the promise resolves. */
+let onSearch: () => Promise<void> = async () => {};
+// What a health check would find, and what the last one found.
+const indexerProblems: { source: string; message: string }[] = [];
+const health: { source: string; message: string }[] = [];
+const log: { time: string; logger: string; message: string }[] = [];
 const commandsRun: ({ name: string } & SearchTarget)[] = [];
 const commands = new Map<
   number,
@@ -126,6 +132,8 @@ const fakeArr = http.createServer(async (req, res) => {
     '/api/v3/queue/details': downloading,
     '/api/v3/qualityProfile': [BEST, REMUX],
     '/api/v3/tag': tags,
+    '/api/v3/health': health,
+    '/api/v3/log': { records: log },
   };
   if (req.method === 'GET' && url.pathname in lists) {
     return reply(200, lists[url.pathname]);
@@ -167,10 +175,16 @@ const fakeArr = http.createServer(async (req, res) => {
     const { name, ...target }: { name: string } & SearchTarget = JSON.parse(
       await readBody(req)
     );
-    commandsRun.push({ name, ...target });
-    const id = commandsRun.length;
+    const id = commands.size + 1;
     const queued = arrNow();
-    commands.set(id, { target, queued });
+    if (name === 'CheckHealth') {
+      health.splice(0, health.length, ...indexerProblems);
+      commands.set(id, { target, queued, ended: { status: 'completed' } });
+    } else {
+      commandsRun.push({ name, ...target });
+      commands.set(id, { target, queued });
+      await onSearch();
+    }
     return reply(201, { id, name, status: 'queued', queued });
   }
   const commandId = /^\/api\/v3\/command\/(\d+)$/.exec(url.pathname)?.[1];
@@ -417,10 +431,20 @@ beforeEach(() => {
   grabbed.length = 0;
   searchDelayMs = 0;
   nextSearch = { status: 'completed' };
+  onSearch = async () => {};
   commandsRun.length = 0;
   commands.clear();
   grabHistory.length = 0;
-  for (const list of [movies, series, episodes, downloading, tags]) {
+  for (const list of [
+    movies,
+    series,
+    episodes,
+    downloading,
+    tags,
+    indexerProblems,
+    health,
+    log,
+  ]) {
     list.length = 0;
   }
   sendMail.mock.resetCalls();
@@ -649,6 +673,111 @@ describe('POST /media/:id/releases/download', () => {
     assert.strictEqual(message.to, 'admin@seerr.dev');
     assert.match(message.subject, /Tron \(1982\)/);
     assert.match(message.text, /https:\/\/seerr\.test\/movie\/12/);
+  });
+
+  it('does not say there is no remux when Radarr could not ask an indexer', async () => {
+    const media = await seedMedia(MediaType.MOVIE, 1, 12);
+    const movie = addMovie(12);
+    const message = 'Indexers unavailable due to failures: NzbNoob';
+    indexerProblems.push(
+      { source: 'UpdateCheck', message: 'New update is available' },
+      { source: 'IndexerStatusCheck', message }
+    );
+    const admin = await loginAs('admin@seerr.dev');
+
+    const res = await admin
+      .post(`/media/${media.id}/releases/download`)
+      .send({ quality: 'remux' });
+
+    assert.deepStrictEqual(res.body, { result: 'blocked', reason: message });
+    assert.deepStrictEqual(labels(movie), ['download']);
+    assert.strictEqual(sendMail.mock.callCount(), 0);
+  });
+
+  it('does not say there is no remux when Radarr could not get one it found', async () => {
+    const media = await seedMedia(MediaType.MOVIE, 1, 12);
+    addMovie(12);
+    const refused = (title: string, time: string) => ({
+      time,
+      logger: 'ProcessDownloadDecisions',
+      message: `Couldn't add release '${title}' to download queue.`,
+    });
+    log.push(refused('Another.Movie', '2026-11-26T15:42:22Z'));
+    const admin = await loginAs('admin@seerr.dev');
+    const click = () =>
+      admin
+        .post(`/media/${media.id}/releases/download`)
+        .send({ quality: 'remux' });
+
+    const before = await click();
+    onSearch = async () => {
+      log.unshift(refused(REMUX_RELEASE, arrNow()));
+    };
+    const res = await click();
+
+    assert.deepStrictEqual(before.body, { result: 'none' });
+    assert.deepStrictEqual(res.body, {
+      result: 'blocked',
+      reason: `Couldn't add release '${REMUX_RELEASE}' to download queue.`,
+    });
+    assert.strictEqual(sendMail.mock.callCount(), 1);
+  });
+
+  it('does not search again while the search of an earlier click runs', async () => {
+    const media = await seedMedia(MediaType.MOVIE, 1, 12);
+    const movie = addMovie(12);
+    nextSearch = { status: 'completed', grab: REMUX_RELEASE };
+    let endSearch = () => {};
+    const searchStarted = new Promise<void>((started) => {
+      onSearch = () =>
+        new Promise((ended) => {
+          endSearch = ended;
+          started();
+        });
+    });
+    const admin = await loginAs('admin@seerr.dev');
+    const click = (quality: string) =>
+      admin.post(`/media/${media.id}/releases/download`).send({ quality });
+
+    const first = click('remux').then((res) => res.body.result);
+    await searchStarted;
+    const second = await click('best');
+    endSearch();
+
+    assert.deepStrictEqual(
+      { first: await first, second: second.body.result, commandsRun },
+      {
+        first: 'grabbed',
+        second: 'searching',
+        commandsRun: [{ name: 'MoviesSearch', movieIds: [12] }],
+      }
+    );
+    assert.strictEqual(movie.qualityProfileId, REMUX.id);
+  });
+
+  it('does not grab a second release before Radarr lists the first one', async () => {
+    const media = await seedMedia(MediaType.MOVIE, 1, 12);
+    const movie = addMovie(12);
+    nextSearch = { status: 'completed', grab: REMUX_RELEASE };
+    const admin = await loginAs('admin@seerr.dev');
+
+    const results = [];
+    for (const quality of ['remux', 'best']) {
+      const res = await admin
+        .post(`/media/${media.id}/releases/download`)
+        .send({ quality });
+      results.push(res.body.result);
+    }
+
+    assert.deepStrictEqual(
+      { results, commandsRun, downloading },
+      {
+        results: ['grabbed', 'downloading'],
+        commandsRun: [{ name: 'MoviesSearch', movieIds: [12] }],
+        downloading: [],
+      }
+    );
+    assert.strictEqual(movie.qualityProfileId, REMUX.id);
   });
 
   it('answers when the mail that there is no remux cannot be sent', async () => {
