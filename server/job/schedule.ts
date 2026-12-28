@@ -229,7 +229,7 @@ export const startJobs = (): void => {
     }),
   });
 
-  // Search again for the clicked titles that are still missing every 24 hours
+  // Every hour, search again for the clicked titles that have been missing for a day
   scheduledJobs.push({
     id: 'download-retry',
     name: 'Download Retry',

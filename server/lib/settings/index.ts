@@ -604,7 +604,7 @@ class Settings {
           schedule: '0 0 1 * * *',
         },
         'download-retry': {
-          schedule: '0 0 6 * * *',
+          schedule: '0 0 * * * *',
         },
         'jellyfin-recently-added-scan': {
           schedule: '0 */5 * * * *',

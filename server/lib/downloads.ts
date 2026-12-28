@@ -1,5 +1,6 @@
 import ServarrBase, {
   type ArrTitleEdit,
+  type QueueItem,
   type ServarrGrab,
 } from '@server/api/servarr/base';
 import RadarrAPI from '@server/api/servarr/radarr';
@@ -34,6 +35,8 @@ interface DownloadState {
   status: 'downloaded' | 'downloading' | 'unreleased' | 'missing';
   /** Milliseconds; 0 when Radarr or Sonarr never searched for it. */
   lastSearched: number;
+  /** Its finished downloads that cannot be imported, which never end by themselves. */
+  unusable: QueueItem[];
 }
 
 /** The quality profiles in Radarr and Sonarr that hold what each click accepts. */
@@ -47,8 +50,10 @@ const PROFILE_NAMES: Record<DownloadQuality, string> = {
 const MOVIE_TAG = 'download';
 const SEASON_TAG = /^download-s(\d+)$/;
 
-/** Free indexer accounts allow few searches a day, so a retry leaves most of them. */
-const RETRY_BATCH = 10;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** Free indexer accounts allow few searches a day, so the retry leaves most of them. */
+const RETRIES_PER_DAY = 10;
 
 /**
  * Radarr and Sonarr read their download clients every minute, and list a release
@@ -59,6 +64,9 @@ const UNLISTED_GRAB_MS = 60_000;
 /** The titles being searched for now, so that no second search grabs one too. */
 const searching = new Set<string>();
 
+/** The unusable downloads the last retry saw, by download ID. */
+let unusableBefore = new Set<string>();
+
 const tagLabel = (target: DownloadTarget): string =>
   target.service === 'radarr' ? MOVIE_TAG : `download-s${target.seasonNumber}`;
 
@@ -67,6 +75,18 @@ const searchedAt = (time: string | undefined): number =>
 
 const grabbedJustNow = (grabs: ServarrGrab[]): boolean =>
   grabs.some(({ date }) => Date.now() - Date.parse(date) < UNLISTED_GRAB_MS);
+
+/**
+ * Radarr or Sonarr could not reach the download client when it found the release.
+ * It tries again only after an RSS sync, which is off where downloads wait for a
+ * click.
+ */
+const isSetAside = ({ status }: QueueItem): boolean =>
+  status === 'downloadClientUnavailable';
+
+const isUnusable = (item: QueueItem): boolean =>
+  item.trackedDownloadStatus === 'warning' &&
+  ['importPending', 'importBlocked'].includes(item.trackedDownloadState);
 
 function editTitle(target: DownloadTarget, edit: ArrTitleEdit): Promise<void> {
   return target.service === 'radarr'
@@ -83,14 +103,16 @@ function search(target: DownloadTarget): Promise<ArrDownloadResponse> {
 async function readState(target: DownloadTarget): Promise<DownloadState> {
   if (target.service === 'radarr') {
     const movie = await target.api.getMovie({ id: target.movieId });
-    const queue = await target.api.getDownloading();
+    const queue = (await target.api.getDownloading()).filter(
+      (item) => item.movieId === movie.id && !isSetAside(item)
+    );
     const grabs = await target.api.getGrabs(movie.id);
 
     let status: DownloadState['status'] = 'unreleased';
     if (movie.hasFile) {
       status = 'downloaded';
     } else if (
-      queue.some((item) => item.movieId === movie.id) ||
+      queue.some((item) => !isUnusable(item)) ||
       grabbedJustNow(grabs)
     ) {
       status = 'downloading';
@@ -102,6 +124,7 @@ async function readState(target: DownloadTarget): Promise<DownloadState> {
       title: `${movie.title} (${movie.year})`,
       status,
       lastSearched: searchedAt(movie.lastSearchTime),
+      unusable: queue.filter(isUnusable),
     };
   }
 
@@ -109,10 +132,13 @@ async function readState(target: DownloadTarget): Promise<DownloadState> {
   const episodes = (await target.api.getEpisodes(target.seriesId)).filter(
     (episode) => episode.seasonNumber === target.seasonNumber
   );
-  const queue = await target.api.getDownloading();
-  const grabs = await target.api.getGrabs(target.seriesId, target.seasonNumber);
-  const downloading = new Set(queue.map((item) => item.episodeId));
   const withoutFile = episodes.filter((episode) => !episode.hasFile);
+  const queue = (await target.api.getDownloading()).filter(
+    (item) =>
+      withoutFile.some((episode) => episode.id === item.episodeId) &&
+      !isSetAside(item)
+  );
+  const grabs = await target.api.getGrabs(target.seriesId, target.seasonNumber);
   const missing = withoutFile.filter(
     (episode) =>
       episode.monitored && Date.parse(episode.airDateUtc) <= Date.now()
@@ -121,10 +147,7 @@ async function readState(target: DownloadTarget): Promise<DownloadState> {
   let status: DownloadState['status'] = 'unreleased';
   if (episodes.length > 0 && withoutFile.length === 0) {
     status = 'downloaded';
-  } else if (
-    withoutFile.some((episode) => downloading.has(episode.id)) ||
-    grabbedJustNow(grabs)
-  ) {
+  } else if (queue.some((item) => !isUnusable(item)) || grabbedJustNow(grabs)) {
     status = 'downloading';
   } else if (missing.length > 0) {
     status = 'missing';
@@ -136,6 +159,7 @@ async function readState(target: DownloadTarget): Promise<DownloadState> {
     lastSearched: Math.min(
       ...missing.map((episode) => searchedAt(episode.lastSearchTime))
     ),
+    unusable: queue.filter(isUnusable),
   };
 }
 
@@ -175,6 +199,23 @@ async function mailNoRemux(title: string, url?: string): Promise<void> {
   }
 }
 
+/** Until they are gone, Radarr and Sonarr grab nothing of the same quality. */
+async function rejectUnusable(
+  target: DownloadTarget,
+  { title, unusable }: DownloadState
+): Promise<void> {
+  // A season pack is in the queue once for each of its episodes.
+  const downloads = new Map(unusable.map((item) => [item.downloadId, item]));
+  for (const item of downloads.values()) {
+    await target.api.rejectDownload(item.id);
+    logger.info('Deleted a download that could not be imported', {
+      label: 'Downloads',
+      title,
+      release: item.title,
+    });
+  }
+}
+
 /**
  * Searches for a title and grabs its best releases, unless it is downloaded,
  * downloading or being searched for already.
@@ -191,10 +232,12 @@ async function download(
 
   searching.add(key);
   try {
-    const { status, title } = await readState(target);
+    const state = await readState(target);
+    const { status, title } = state;
     if (status === 'downloaded' || status === 'downloading') {
       return { result: status, title };
     }
+    await rejectUnusable(target, state);
     await prepare?.();
     return { ...(await search(target)), title };
   } finally {
@@ -292,6 +335,11 @@ async function findClickedSeasons(
 /**
  * Searches again for the clicked titles that are still missing, those that have
  * gone longest without a search first. Never touches a title nobody clicked.
+ *
+ * It runs every hour, but searches for a title at most once a day. An account's
+ * downloads for the day come back 24 hours after they were used, so a job that ran
+ * once a day would always come just too early. While an indexer is blocked, a title
+ * waits for it for another day.
  */
 export async function retryDownloads(): Promise<void> {
   const { radarr, sonarr } = getSettings();
@@ -302,14 +350,19 @@ export async function retryDownloads(): Promise<void> {
       ...details,
     });
 
-  const clicked: DownloadTarget[] = [];
+  const clicked: { target: DownloadTarget; retryAfterMs: number }[] = [];
   for (const [servers, findClicked] of [
     [radarr, findClickedMovies],
     [sonarr, findClickedSeasons],
   ] as const) {
     for (const server of servers) {
       try {
-        clicked.push(...(await findClicked(server)));
+        const targets = await findClicked(server);
+        if (targets.length > 0) {
+          const blocked = await targets[0].api.findBlockedIndexers();
+          const retryAfterMs = blocked ? 2 * DAY_MS : DAY_MS;
+          clicked.push(...targets.map((target) => ({ target, retryAfterMs })));
+        }
       } catch (e) {
         logFailure('Failed to read the clicked titles', e, {
           server: server.name,
@@ -318,12 +371,25 @@ export async function retryDownloads(): Promise<void> {
     }
   }
 
-  const missing: { target: DownloadTarget; state: DownloadState }[] = [];
-  for (const target of clicked) {
+  let retriesLeft = RETRIES_PER_DAY;
+  const unusableNow = new Set<string>();
+  const due: { target: DownloadTarget; state: DownloadState }[] = [];
+  for (const { target, retryAfterMs } of clicked) {
     try {
       const state = await readState(target);
+      const downloadIds = state.unusable.map((item) => item.downloadId);
+      downloadIds.forEach((id) => unusableNow.add(id));
       if (state.status === 'missing') {
-        missing.push({ target, state });
+        const sinceSearch = Date.now() - state.lastSearched;
+        if (sinceSearch < DAY_MS) {
+          retriesLeft--;
+        } else if (
+          sinceSearch >= retryAfterMs &&
+          // An import can also fail for a moment, so a download gets an hour.
+          downloadIds.every((id) => unusableBefore.has(id))
+        ) {
+          due.push({ target, state });
+        }
       } else if (state.status === 'downloaded') {
         // Without its tag, a title is not downloaded again once its file is deleted.
         await editTitle(target, {
@@ -339,8 +405,10 @@ export async function retryDownloads(): Promise<void> {
     }
   }
 
-  missing.sort((a, b) => a.state.lastSearched - b.state.lastSearched);
-  for (const { target, state } of missing.slice(0, RETRY_BATCH)) {
+  unusableBefore = unusableNow;
+
+  due.sort((a, b) => a.state.lastSearched - b.state.lastSearched);
+  for (const { target, state } of due.slice(0, Math.max(retriesLeft, 0))) {
     try {
       const { result, titles, reason } = await download(target);
       logger.info('Searched again for a clicked title', {

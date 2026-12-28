@@ -86,7 +86,17 @@ const REMUX = { id: 2, name: 'Remux' };
 const movies: FakeMovie[] = [];
 const series: FakeTitle[] = [];
 const episodes: FakeEpisode[] = [];
-const downloading: { movieId?: number; episodeId?: number }[] = [];
+interface FakeDownload {
+  id?: number;
+  movieId?: number;
+  episodeId?: number;
+  downloadId?: string;
+  status?: string;
+  trackedDownloadStatus?: string;
+  trackedDownloadState?: string;
+}
+const downloading: FakeDownload[] = [];
+const rejected: { id: number; blocklist: string | null }[] = [];
 const tags: { id: number; label: string }[] = [];
 
 // Radarr's and Sonarr's timestamps are to the second.
@@ -144,6 +154,15 @@ const fakeArr = http.createServer(async (req, res) => {
     const titles: FakeTitle[] = kind === 'movie' ? movies : series;
     const title = titles.find((title) => title.id === Number(id));
     return title ? reply(200, title) : reply(404, { message: 'NotFound' });
+  }
+  const queueId = /^\/api\/v3\/queue\/(\d+)$/.exec(url.pathname)?.[1];
+  if (queueId && req.method === 'DELETE') {
+    const id = Number(queueId);
+    const downloadId = downloading.find((item) => item.id === id)?.downloadId;
+    const left = downloading.filter((item) => item.downloadId !== downloadId);
+    downloading.splice(0, downloading.length, ...left);
+    rejected.push({ id, blocklist: url.searchParams.get('blocklist') });
+    return reply(200, {});
   }
   if (url.pathname === '/api/v3/tag' && req.method === 'POST') {
     const { label }: { label: string } = JSON.parse(await readBody(req));
@@ -317,6 +336,14 @@ function addSeason(
   }
 }
 
+const unusable = (item: FakeDownload): FakeDownload => ({
+  downloadId: 'unusable',
+  status: 'completed',
+  trackedDownloadStatus: 'warning',
+  trackedDownloadState: 'importBlocked',
+  ...item,
+});
+
 const labels = (title: FakeTitle) =>
   title.tags.map((id) => tags.find((tag) => tag.id === id)?.label);
 
@@ -440,6 +467,7 @@ beforeEach(() => {
     series,
     episodes,
     downloading,
+    rejected,
     tags,
     indexerProblems,
     health,
@@ -780,6 +808,23 @@ describe('POST /media/:id/releases/download', () => {
     assert.strictEqual(movie.qualityProfileId, REMUX.id);
   });
 
+  it('replaces a download that cannot be imported when the admin clicks again', async () => {
+    const media = await seedMedia(MediaType.MOVIE, 1, 12);
+    addMovie(12);
+    downloading.push(unusable({ id: 5, movieId: 12 }));
+    nextSearch = { status: 'completed', grab: REMUX_RELEASE };
+    const admin = await loginAs('admin@seerr.dev');
+
+    const res = await admin
+      .post(`/media/${media.id}/releases/download`)
+      .send({ quality: 'remux' });
+
+    assert.deepStrictEqual(
+      { result: res.body.result, rejected },
+      { result: 'grabbed', rejected: [{ id: 5, blocklist: 'true' }] }
+    );
+  });
+
   it('answers when the mail that there is no remux cannot be sent', async () => {
     const media = await seedMedia(MediaType.MOVIE, 1, 12);
     addMovie(12);
@@ -952,6 +997,80 @@ describe('retryDownloads', () => {
         (command) => 'movieIds' in command && command.movieIds[0]
       ),
       [12, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    );
+  });
+
+  const hoursAgo = (hours: number) =>
+    new Date(Date.now() - hours * 60 * 60 * 1000).toISOString();
+
+  it('searches for a title once a day, and for 10 titles a day', async () => {
+    for (let id = 1; id <= 8; id++) {
+      addMovie(id, { tags: [CLICKED], lastSearchTime: hoursAgo(23) });
+    }
+    for (let id = 11; id <= 14; id++) {
+      addMovie(id, { tags: [CLICKED], lastSearchTime: hoursAgo(40 - id) });
+    }
+
+    await retryDownloads();
+
+    assert.deepStrictEqual(
+      commandsRun.map(
+        (command) => 'movieIds' in command && command.movieIds[0]
+      ),
+      [11, 12]
+    );
+  });
+
+  it('waits up to another day for a blocked indexer', async () => {
+    indexerProblems.push({
+      source: 'IndexerLongTermStatusCheck',
+      message: 'Indexers unavailable due to failures: NzbNoob',
+    });
+    addMovie(1, { tags: [CLICKED], lastSearchTime: hoursAgo(47) });
+    addMovie(2, { tags: [CLICKED], lastSearchTime: hoursAgo(49) });
+
+    await retryDownloads();
+
+    assert.deepStrictEqual(commandsRun, [
+      { name: 'MoviesSearch', movieIds: [2] },
+    ]);
+  });
+
+  it('searches for a movie whose release was only set aside', async () => {
+    addMovie(1, { tags: [CLICKED] });
+    downloading.push({ movieId: 1, status: 'downloadClientUnavailable' });
+
+    await retryDownloads();
+
+    assert.deepStrictEqual(
+      { commandsRun, rejected },
+      {
+        commandsRun: [{ name: 'MoviesSearch', movieIds: [1] }],
+        rejected: [],
+      }
+    );
+  });
+
+  it('replaces a season pack that still cannot be imported an hour later', async () => {
+    tags.push({ id: 2, label: 'download-s2' });
+    addSeason({ id: 9, title: 'Show', qualityProfileId: 1, tags: [2] }, 2);
+    downloading.push(
+      ...episodes.map((episode, i) =>
+        unusable({ id: i + 1, episodeId: episode.id })
+      )
+    );
+
+    await retryDownloads();
+    const first = { rejected: [...rejected], commandsRun: [...commandsRun] };
+    await retryDownloads();
+
+    assert.deepStrictEqual(first, { rejected: [], commandsRun: [] });
+    assert.deepStrictEqual(
+      { rejected, commandsRun },
+      {
+        rejected: [{ id: EPISODES_PER_SEASON, blocklist: 'true' }],
+        commandsRun: [{ name: 'SeasonSearch', seriesId: 9, seasonNumber: 2 }],
+      }
     );
   });
 

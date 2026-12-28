@@ -58,7 +58,7 @@ export interface QualityProfile {
   name: string;
 }
 
-interface QueueItem {
+export interface QueueItem {
   size: number;
   title: string;
   sizeleft: number;
@@ -258,8 +258,16 @@ class ServarrBase<QueueItemAppendT> extends ExternalAPI {
   };
 
   /** Everything it is downloading or importing. `getQueue` reads only the first page. */
-  public getDownloading = async (): Promise<QueueItemAppendT[]> =>
-    (await this.axios.get<QueueItemAppendT[]>('/queue/details')).data;
+  public getDownloading = async (): Promise<(QueueItem & QueueItemAppendT)[]> =>
+    (await this.axios.get<(QueueItem & QueueItemAppendT)[]>('/queue/details'))
+      .data;
+
+  /** Deletes a download, and has it never grab that release again. */
+  public rejectDownload = async (queueId: number): Promise<void> => {
+    await this.axios.delete(`/queue/${queueId}`, {
+      params: { removeFromClient: true, blocklist: true, skipRedownload: true },
+    });
+  };
 
   public getTags = async (): Promise<Tag[]> => {
     try {
@@ -375,24 +383,34 @@ class ServarrBase<QueueItemAppendT> extends ExternalAPI {
   }
 
   /**
-   * Why a search that grabbed nothing does not show that there is no release:
-   * an indexer it could not ask, or one that would not hand over a release it
-   * found, as when the account's downloads for the day are used up.
+   * What it says about the indexers it stopped asking for a while, as when an
+   * account's downloads for the day are used up. Undefined when it asks them all.
    */
-  private async findBlock(
-    since: number,
-    { pollIntervalMs }: AutomaticSearchWait
-  ): Promise<string | undefined> {
+  public async findBlockedIndexers({
+    pollIntervalMs,
+  }: AutomaticSearchWait = {}): Promise<string | undefined> {
     await this.runToEnd(
       { name: 'CheckHealth' },
       { pollIntervalMs, timeoutMs: HEALTH_CHECK_TIMEOUT_MS }
     );
     const { data: problems } = await this.axios.get<ServarrHealth[]>('/health');
-    const blocked = problems.find(({ source }) =>
+    return problems.find(({ source }) =>
       BLOCKED_INDEXER_CHECKS.includes(source)
-    );
+    )?.message;
+  }
+
+  /**
+   * Why a search that grabbed nothing does not show that there is no release:
+   * an indexer it could not ask, or one that would not hand over a release it
+   * found.
+   */
+  private async findBlock(
+    since: number,
+    wait: AutomaticSearchWait
+  ): Promise<string | undefined> {
+    const blocked = await this.findBlockedIndexers(wait);
     if (blocked) {
-      return blocked.message;
+      return blocked;
     }
 
     const { data: log } = await this.axios.get<{ records: ServarrLogLine[] }>(
